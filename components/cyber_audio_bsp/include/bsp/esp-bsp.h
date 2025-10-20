@@ -5,4 +5,4 @@
  */
 
 #pragma once
-#include "bsp/esp-box-3.h"
+#include "bsp/cyber_audio_box.h"

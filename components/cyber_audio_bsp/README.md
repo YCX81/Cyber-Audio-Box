@@ -1,6 +1,6 @@
-# BSP: ESP-BOX-3
+# BSP: CYBER_AUDIO_BOX
 
-| [HW Reference](https://github.com/espressif/esp-box/tree/master/hardware) | [HOW TO USE API](API.md) | [EXAMPLES](#compatible-bsp-examples) | [![Component Registry](https://components.espressif.com/components/espressif/esp-box-3/badge.svg)](https://components.espressif.com/components/espressif/esp-box-3) | ![maintenance-status](https://img.shields.io/badge/maintenance-actively--developed-brightgreen.svg) |
+| [HW Reference](https://github.com/espressif/esp-box/tree/master/hardware) | [HOW TO USE API](API.md) | [EXAMPLES](#compatible-bsp-examples) | [![Component Registry](https://components.espressif.com/components/espressif/cyber_audio_box/badge.svg)](https://components.espressif.com/components/espressif/cyber_audio_box) | ![maintenance-status](https://img.shields.io/badge/maintenance-actively--developed-brightgreen.svg) |
 | --- | --- | --- | --- | --- |
 
 ## Overview
@@ -15,7 +15,7 @@ ESP32-S3-BOX-3 comes with 16MB of QSPI flash and 16MB of Octal PSRAM. ESP32-S3-B
 ESP32-S3-BOX-3 also uses a Type-C USB connector that provides 5 V of power input, while also supporting serial and JTAG debugging, as well as a programming interface; all through the same connector.
 
 </td><td width="200" valign="top">
-  <img src="doc/esp-box-3.webp">
+  <img src="doc/cyber_audio_box.webp">
 </td></tr>
 </table>
 
