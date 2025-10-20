@@ -1,0 +1,35 @@
+# ESP-IDF 构建输出
+build/
+sdkconfig.old
+*.pyc
+__pycache__/
+
+# 组件管理器下载的依赖
+managed_components/
+dependencies.lock
+
+# IDE 配置文件
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 编译产物
+*.o
+*.a
+*.so
+*.elf
+*.bin
+*.map
+
+# 操作系统文件
+.DS_Store
+Thumbs.db
+
+# ESP-IDF 特定
+sdkconfig.*.old
+.devcontainer/
+
+# 日志文件
+*.log
