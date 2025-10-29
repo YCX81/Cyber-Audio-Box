@@ -1,5 +1,5 @@
 version: "3.0.3"
-description: Board Support Package (BSP) for ESP32-S3-BOX-3
+description: Board Support Package (BSP) for Cyber Audio Box
 url: https://github.com/espressif/esp-bsp/tree/master/bsp/cyber_audio_box
 
 targets:
@@ -10,31 +10,39 @@ tags:
 
 dependencies:
   idf: ">=5.3" # We use I2C Driver-NG from IDF v5.2 but esp-codec-dev supports from v5.3
-  esp_lcd_touch_tt21100: "^1"
-  esp_lcd_touch_gt911: "^1"
-  esp_lcd_ili9341: "^2.0.1"
 
+  # Touch screen support
+  espressif/esp_lcd_touch_ft5x06: "^1"
+
+  # LVGL graphics library
   espressif/esp_lvgl_port:
     version: "^2"
     public: true
-    override_path: "../../components/esp_lvgl_port"
 
-  esp_codec_dev:
+  # Audio codec support (ES8311 + ES7210)
+  espressif/esp_codec_dev:
     version: "~1.5"
     public: true
 
-  button:
-    version: "^4"
+  # Button support
+  espressif/button:
+    version: "^3"
     public: true
 
-  icm42670:
-    version: "^2.0.2"
+  # PCA9557 IO Expander (for LCD CS, PA EN, Camera control)
+  # Using zqxy/pca9557 for compatibility with I2C master API
+  zqxy/pca9557:
+    version: "^1.0.0"
     public: true
-    override_path: "../../components/icm42670"
 
-examples:
-  - path: ../../examples/display
-  - path: ../../examples/display_rotation
-  - path: ../../examples/display_audio_photo
-  - path: ../../examples/display_lvgl_demos
-  - path: ../../examples/display_lvgl_benchmark
+  # QMI8658 IMU Sensor (6-axis accelerometer + gyroscope)
+  waveshare/qmi8658:
+    version: "^1.0.1"
+    public: true
+
+  # Camera support
+  espressif/esp32-camera:
+    version: "^2.0.13"
+    public: true
+    rules:
+      - if: "idf_version >= 5.3"

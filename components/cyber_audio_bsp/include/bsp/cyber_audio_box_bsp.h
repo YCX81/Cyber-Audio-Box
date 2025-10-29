@@ -21,12 +21,18 @@
 #include "esp_codec_dev.h"
 #include "esp_vfs_fat.h"
 #include "iot_button.h"
+#include "pca9557.h"  // IO Expander
+#include "qmi8658.h"  // IMU Sensor
 #include "sdkconfig.h"
 
 #if (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
 #endif  // BSP_CONFIG_NO_GRAPHIC_LIB == 0
+
+#ifdef CONFIG_BSP_CAMERA_SUPPORT
+#include "esp_camera.h"
+#endif  // CONFIG_BSP_CAMERA_SUPPORT
 
 /**************************************************************************************************
  *  BSP Board Name
@@ -58,135 +64,199 @@
 /** @} */  // end of capabilities
 
 /**************************************************************************************************
- *  ESP-BOX pinout
+ *  Cyber Audio Box ESP32-S3 pinout
  **************************************************************************************************/
 
 /** @defgroup g01_i2c I2C
  *  @brief I2C BSP API
+ *  @note I2C bus is shared with codec (ES8311, ES7210), IO expander (PCA9557)
+ * and IMU (QMI8658)
  *  @{
  */
-#define BSP_I2C_SCL (GPIO_NUM_18)
-#define BSP_I2C_SDA (GPIO_NUM_8)
+#define BSP_I2C_SCL (GPIO_NUM_2)
+#define BSP_I2C_SDA (GPIO_NUM_1)
 /** @} */  // end of i2c
 
 /** @defgroup g03_audio Audio
  *  @brief Audio BSP API
+ *  @note Power amplifier is controlled via PCA9557 IO expander
  *  @{
  */
-#define BSP_I2S_SCLK (GPIO_NUM_17)
-#define BSP_I2S_MCLK (GPIO_NUM_2)
-#define BSP_I2S_LCLK (GPIO_NUM_45)
-#define BSP_I2S_DOUT (GPIO_NUM_15)  // To Codec ES8311
-#define BSP_I2S_DSIN (GPIO_NUM_16)  // From ADC ES7210
-#define BSP_POWER_AMP_IO (GPIO_NUM_46)
-#define BSP_MUTE_STATUS (GPIO_NUM_1)
+#define BSP_I2S_SCLK (GPIO_NUM_14)
+#define BSP_I2S_MCLK (GPIO_NUM_38)
+#define BSP_I2S_LCLK (GPIO_NUM_13)
+#define BSP_I2S_DOUT (GPIO_NUM_45)      // To Codec ES8311
+#define BSP_I2S_DSIN (GPIO_NUM_12)      // From ADC ES7210 (4-channel)
+#define BSP_POWER_AMP_IO (GPIO_NUM_NC)  // Controlled by PCA9557
+#define BSP_MUTE_STATUS (GPIO_NUM_NC)
 /** @} */  // end of audio
 
 /** @defgroup g04_display Display and Touch
  *  @brief Display BSP API
+ *  @note LCD: ST7789 320x240 SPI interface, Touch: FT5x06 I2C interface
+ *  @note LCD CS is controlled via PCA9557 IO expander
  *  @{
  */
-#define BSP_LCD_DATA0 (GPIO_NUM_6)
-#define BSP_LCD_PCLK (GPIO_NUM_7)
-#define BSP_LCD_CS (GPIO_NUM_5)
-#define BSP_LCD_DC (GPIO_NUM_4)
-#define BSP_LCD_RST (GPIO_NUM_48)
+#define BSP_LCD_DATA0 (GPIO_NUM_40)  // SPI MOSI
+#define BSP_LCD_PCLK (GPIO_NUM_41)   // SPI CLK
+#define BSP_LCD_CS (GPIO_NUM_NC)     // Controlled by PCA9557
+#define BSP_LCD_DC (GPIO_NUM_39)
+#define BSP_LCD_RST (GPIO_NUM_NC)
 
-#define BSP_LCD_BACKLIGHT (GPIO_NUM_47)
-#define BSP_LCD_TOUCH_INT (GPIO_NUM_3)
+#define BSP_LCD_BACKLIGHT (GPIO_NUM_42)
+#define BSP_LCD_TOUCH_INT (GPIO_NUM_NC)
 /** @} */  // end of display
-
-/** @defgroup g07_usb USB
- *  @brief USB BSP API
- *  @{
- */
-#define BSP_USB_POS (GPIO_NUM_20)
-#define BSP_USB_NEG (GPIO_NUM_19)
-/** @} */  // end of usb
-
-/** @defgroup g05_buttons Buttons
- *  @brief Buttons BSP API
- *  @{
- */
-#define BSP_BUTTON_CONFIG_IO (GPIO_NUM_0)
-#define BSP_BUTTON_MUTE_IO (GPIO_NUM_1)
-/** @} */  // end of buttons
 
 /** @defgroup g02_storage SD Card and SPIFFS
  *  @brief SPIFFS and SD card BSP API
  *  @{
  */
-/* uSD card MMC */
-#define BSP_SD_D0 (GPIO_NUM_9)
-#define BSP_SD_D1 (GPIO_NUM_13)
-#define BSP_SD_D2 (GPIO_NUM_42)
-#define BSP_SD_D3 (GPIO_NUM_12)
-#define BSP_SD_CMD (GPIO_NUM_14)
-#define BSP_SD_CLK (GPIO_NUM_11)
+/* uSD card - 1-bit SDMMC mode */
+#define BSP_SD_D0 (GPIO_NUM_21)
+#define BSP_SD_D1 (GPIO_NUM_NC)
+#define BSP_SD_D2 (GPIO_NUM_NC)
+#define BSP_SD_D3 (GPIO_NUM_NC)
+#define BSP_SD_CMD (GPIO_NUM_48)
+#define BSP_SD_CLK (GPIO_NUM_47)
 #define BSP_SD_DET (GPIO_NUM_NC)
-#define BSP_SD_POWER (GPIO_NUM_43)
+#define BSP_SD_POWER (GPIO_NUM_NC)
 
-/* uSD card SPI */
-#define BSP_SD_SPI_MISO (GPIO_NUM_9)
-#define BSP_SD_SPI_CS (GPIO_NUM_12)
-#define BSP_SD_SPI_MOSI (GPIO_NUM_14)
-#define BSP_SD_SPI_CLK (GPIO_NUM_11)
+/* uSD card SPI (not used) */
+#define BSP_SD_SPI_MISO (GPIO_NUM_21)
+#define BSP_SD_SPI_CS (GPIO_NUM_NC)
+#define BSP_SD_SPI_MOSI (GPIO_NUM_48)
+#define BSP_SD_SPI_CLK (GPIO_NUM_47)
 /** @} */  // end of storage
 
-/** @defgroup g00_pmod PMOD
- *  @brief PMOD
+/** @defgroup g06_io_expander PCA9557 IO Expander
+ *  @brief PCA9557 IO Expander BSP API
+ *  @note PCA9557 controls LCD CS, Power Amplifier Enable, and Camera Power
  *  @{
  */
-/* PMOD */
-/*
- * PMOD interface (peripheral module interface) is an open standard defined by
- * Digilent Inc. for peripherals used with FPGA or microcontroller development
- * boards.
- *
- * ESP-BOX contains two double PMOD connectors, protected with ESD protection
- * diodes. Power pins are on 3.3V.
- *
- * Double PMOD Connectors on CYBER_AUDIO_BOX dock are labeled as follows:
- *      |------------|
- *      | IO1    IO5 |
- *      | IO2    IO6 |
- *      | IO3    IO7 |
- *      | IO4    IO8 |
- *      |------------|
- *      | GND    GND |
- *      | 3V3    3V3 |
- *      |------------|
- */
-#define BSP_PMOD1_IO1 GPIO_NUM_42
-#define BSP_PMOD1_IO2 BSP_USB_POS
-#define BSP_PMOD1_IO3 GPIO_NUM_39
-#define BSP_PMOD1_IO4 \
-  GPIO_NUM_40  // Intended for I2C SCL (pull-up NOT populated)
-#define BSP_PMOD1_IO5 GPIO_NUM_21
-#define BSP_PMOD1_IO6 BSP_USB_NEG
-#define BSP_PMOD1_IO7 GPIO_NUM_38
-#define BSP_PMOD1_IO8 \
-  GPIO_NUM_41  // Intended for I2C SDA (pull-up NOT populated)
+#define BSP_PCA9557_I2C_ADDR (0x19)
 
-#define BSP_PMOD2_IO1 GPIO_NUM_13  // Intended for SPI2 Q (MISO)
-#define BSP_PMOD2_IO2 GPIO_NUM_9   // Intended for SPI2 HD (Hold)
-#define BSP_PMOD2_IO3 GPIO_NUM_12  // Intended for SPI2 CLK
-#define BSP_PMOD2_IO4 GPIO_NUM_44  // UART0 RX by default
-#define BSP_PMOD2_IO5 GPIO_NUM_10  // Intended for SPI2 CS
-#define BSP_PMOD2_IO6 GPIO_NUM_14  // Intended for SPI2 WP (Write-protect)
-#define BSP_PMOD2_IO7 GPIO_NUM_11  // Intended for SPI2 D (MOSI)
-#define BSP_PMOD2_IO8 GPIO_NUM_43  // UART0 TX by defaultf
-/** @} */                          // end of pmod
+/* PCA9557 GPIO bit definitions */
+#define BSP_PCA9557_LCD_CS_BIT    (0)  // Bit 0: LCD CS control
+#define BSP_PCA9557_PA_EN_BIT     (1)  // Bit 1: Power Amplifier Enable
+#define BSP_PCA9557_DVP_PWDN_BIT  (2)  // Bit 2: Camera Power Down
+
+/**
+ * @brief Initialize PCA9557 IO Expander
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_io_expander_init(void);
+
+/**
+ * @brief Set LCD CS pin level
+ *
+ * @param level 0 for low, 1 for high
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_io_expander_set_lcd_cs(uint8_t level);
+
+/**
+ * @brief Set Power Amplifier enable pin level
+ *
+ * @param level 0 for disabled, 1 for enabled
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_io_expander_set_pa_en(uint8_t level);
+
+/**
+ * @brief Set Camera power down pin level
+ *
+ * @param level 0 for powered on, 1 for powered down
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_io_expander_set_dvp_pwdn(uint8_t level);
+/** @} */  // end of io_expander
+
+/** @defgroup g07_imu QMI8658 IMU Sensor
+ *  @brief QMI8658 6-axis IMU Sensor BSP API
+ *  @note Includes 3-axis accelerometer and 3-axis gyroscope
+ *  @{
+ */
+#define BSP_QMI8658_I2C_ADDR (0x6A)
+
+/**
+ * @brief IMU data structure
+ */
+typedef struct {
+  float acc_x;   /*!< Accelerometer X-axis (g) */
+  float acc_y;   /*!< Accelerometer Y-axis (g) */
+  float acc_z;   /*!< Accelerometer Z-axis (g) */
+  float gyro_x;  /*!< Gyroscope X-axis (dps) */
+  float gyro_y;  /*!< Gyroscope Y-axis (dps) */
+  float gyro_z;  /*!< Gyroscope Z-axis (dps) */
+} bsp_imu_data_t;
+
+/**
+ * @brief Initialize QMI8658 IMU sensor
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_imu_init(void);
+
+/**
+ * @brief Read IMU data (accelerometer and gyroscope)
+ *
+ * @param[out] data Pointer to IMU data structure
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_imu_read(bsp_imu_data_t* data);
+/** @} */  // end of imu
+
+#ifdef CONFIG_BSP_CAMERA_SUPPORT
+/** @defgroup g08_camera Camera
+ *  @brief Camera BSP API
+ *  @note Camera power is controlled via PCA9557 IO expander
+ *  @{
+ */
+#define BSP_CAMERA_XCLK    (GPIO_NUM_5)
+#define BSP_CAMERA_PCLK    (GPIO_NUM_7)
+#define BSP_CAMERA_VSYNC   (GPIO_NUM_3)
+#define BSP_CAMERA_HREF    (GPIO_NUM_46)
+#define BSP_CAMERA_D0      (GPIO_NUM_16)
+#define BSP_CAMERA_D1      (GPIO_NUM_18)
+#define BSP_CAMERA_D2      (GPIO_NUM_8)
+#define BSP_CAMERA_D3      (GPIO_NUM_17)
+#define BSP_CAMERA_D4      (GPIO_NUM_15)
+#define BSP_CAMERA_D5      (GPIO_NUM_6)
+#define BSP_CAMERA_D6      (GPIO_NUM_4)
+#define BSP_CAMERA_D7      (GPIO_NUM_9)
+
+/**
+ * @brief Initialize camera
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_camera_init(void);
+/** @} */  // end of camera
+#endif  // CONFIG_BSP_CAMERA_SUPPORT
 
 /** \addtogroup g05_buttons
  *  @brief BSP Buttons
+ *  @note This board has no physical buttons (touchscreen only)
  *  @{
  */
 typedef enum {
-  BSP_BUTTON_CONFIG = 0,
-  BSP_BUTTON_MUTE,
-  BSP_BUTTON_MAIN,
-  BSP_BUTTON_NUM
+  BSP_BUTTON_MAIN = 0,  // Touchscreen button
+  BSP_BUTTON_NUM = 1
 } bsp_button_t;
 /** @} */  // end of buttons
 
@@ -307,6 +377,29 @@ esp_err_t bsp_i2c_deinit(void);
  *      - I2C handle
  */
 i2c_master_bus_handle_t bsp_i2c_get_handle(void);
+
+/**
+ * @brief Initialize board peripherals in correct order
+ *
+ * This function initializes I2C bus, IO Expander, and IMU sensor in the
+ * correct dependency order. This is the recommended one-call initialization
+ * for basic board functionality.
+ *
+ * After calling this function, you can safely call:
+ * - bsp_display_start() for LCD and touch
+ * - bsp_audio_codec_speaker_init() for audio output
+ * - bsp_audio_codec_microphone_init() for audio input
+ * - bsp_sdcard_mount() for SD card access
+ *
+ * @note IMU initialization failure will not cause this function to fail,
+ *       as the IMU is optional for basic board operation.
+ *
+ * @return
+ *      - ESP_OK                On success
+ *      - ESP_ERR_INVALID_ARG   I2C parameter error
+ *      - ESP_FAIL              I2C or IO Expander initialization failed
+ */
+esp_err_t bsp_board_init(void);
 
 /** @} */  // end of i2c
 

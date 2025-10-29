@@ -1,0 +1,1014 @@
+/*
+ * Cyber Audio Box BSP Test Program
+ *
+ * This program tests all BSP functionalities including:
+ * - LCD Display & Touch
+ * - SD Card
+ * - Audio Codec
+ * - PCA9557 IO Expander
+ * - QMI8658 IMU Sensor
+ */
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "bsp/cyber_audio_box_bsp.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/task.h"
+#include "nvs_flash.h"
+
+#ifdef CONFIG_BSP_CAMERA_SUPPORT
+#include "esp_camera.h"
+#endif
+
+static const char* TAG = "BSP_TEST";
+
+// Event group for synchronization
+EventGroupHandle_t test_event_group;
+
+// Display handle for rotation testing
+static lv_display_t* g_disp = NULL;
+
+// Camera test globals
+static bool camera_preview_running = false;
+static TaskHandle_t camera_preview_task_handle = NULL;
+static lv_obj_t* camera_img = NULL;
+
+// Camera image descriptor (zero-copy display, adapted for LVGL v9)
+static lv_img_dsc_t camera_img_dsc = {
+  .header.cf = LV_COLOR_FORMAT_RGB565,
+  .header.w = 320,
+  .header.h = 240,
+  .data_size = 320 * 240 * 2,
+  .data = NULL,
+};
+
+// Microphone test globals
+static int16_t* mic_record_buffer = NULL;
+static size_t mic_record_size = 0;
+static lv_obj_t* mic_status_label = NULL;
+
+// Global codec handles (14-handheld pattern - initialized once, reused)
+static esp_codec_dev_handle_t g_spk_codec = NULL;
+static esp_codec_dev_handle_t g_mic_codec = NULL;
+
+#define LCD_INIT_BIT (1 << 0)
+#define TOUCH_INIT_BIT (1 << 1)
+#define SDCARD_INIT_BIT (1 << 2)
+#define AUDIO_INIT_BIT (1 << 3)
+#define IO_EXP_INIT_BIT (1 << 4)
+#define IMU_INIT_BIT (1 << 5)
+#define CAMERA_INIT_BIT (1 << 6)
+#define MIC_INIT_BIT (1 << 7)
+
+/******************************************************************************
+ * Memory Usage Monitor
+ *****************************************************************************/
+static void display_memory_usage(void) {
+  size_t total_dram = heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
+  size_t free_dram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+  size_t used_dram = total_dram - free_dram;
+
+  size_t total_psram = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+  size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  size_t used_psram = total_psram - free_psram;
+
+  size_t dram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+  size_t psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+
+  ESP_LOGI(TAG, "========== Memory Status ==========");
+  ESP_LOGI(TAG,
+           "DRAM Total: %zu bytes, Used: %zu (%.1f%%), Free: %zu, Largest: %zu",
+           total_dram, used_dram, (float)used_dram / total_dram * 100,
+           free_dram, dram_largest);
+  ESP_LOGI(
+      TAG,
+      "PSRAM Total: %zu bytes, Used: %zu (%.1f%%), Free: %zu, Largest: %zu",
+      total_psram, used_psram, (float)used_psram / total_psram * 100,
+      free_psram, psram_largest);
+  ESP_LOGI(TAG, "===================================");
+}
+
+// Note: Individual I2C and IO Expander tests removed
+// Use bsp_board_init() instead which initializes all peripherals in correct
+// order
+
+/******************************************************************************
+ * QMI8658 IMU Sensor Test
+ *****************************************************************************/
+static esp_err_t test_imu_sensor(void) {
+  ESP_LOGI(TAG,
+           "[TEST] Testing QMI8658 IMU Sensor (already initialized by "
+           "bsp_board_init)...");
+
+  // Read IMU data to verify sensor is working
+  ESP_LOGI(TAG, "[TEST] Reading IMU data...");
+  bsp_imu_data_t imu_data;
+  esp_err_t ret = bsp_imu_read(&imu_data);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "[FAIL] IMU read failed: %s", esp_err_to_name(ret));
+    return ret;
+  }
+
+  ESP_LOGI(TAG, "[DATA] Accel: X=%.3f, Y=%.3f, Z=%.3f g", imu_data.acc_x,
+           imu_data.acc_y, imu_data.acc_z);
+  ESP_LOGI(TAG, "[DATA] Gyro:  X=%.3f, Y=%.3f, Z=%.3f dps", imu_data.gyro_x,
+           imu_data.gyro_y, imu_data.gyro_z);
+  ESP_LOGI(TAG, "[PASS] IMU sensor test OK");
+
+  return ESP_OK;
+}
+
+/******************************************************************************
+ * Display & Touch Test
+ *****************************************************************************/
+static esp_err_t test_display(void) {
+  ESP_LOGI(TAG, "[TEST] Initializing Display...");
+
+  lv_display_t* display = bsp_display_start();
+  if (display == NULL) {
+    ESP_LOGE(TAG, "[FAIL] Display initialization failed");
+    return ESP_FAIL;
+  }
+
+  // Save display handle for rotation testing
+  g_disp = display;
+
+  ESP_LOGI(TAG, "[PASS] Display initialized successfully");
+
+  // Set backlight brightness
+  ESP_LOGI(TAG, "[TEST] Setting backlight brightness...");
+  bsp_display_brightness_set(80);
+  ESP_LOGI(TAG, "[PASS] Backlight set to 80%%");
+
+  xEventGroupSetBits(test_event_group, LCD_INIT_BIT);
+  return ESP_OK;
+}
+
+static esp_err_t test_touch(void) {
+  ESP_LOGI(TAG, "[TEST] Initializing Touch...");
+
+  lv_indev_t* touch_indev = bsp_display_get_input_dev();
+  if (touch_indev == NULL) {
+    ESP_LOGE(TAG, "[FAIL] Touch initialization failed");
+    return ESP_FAIL;
+  }
+
+  ESP_LOGI(TAG, "[PASS] Touch initialized successfully");
+  xEventGroupSetBits(test_event_group, TOUCH_INIT_BIT);
+  return ESP_OK;
+}
+
+/******************************************************************************
+ * SD Card Test
+ *****************************************************************************/
+static esp_err_t test_sdcard(void) {
+  ESP_LOGI(TAG, "[TEST] Mounting SD Card...");
+
+  esp_err_t ret = bsp_sdcard_mount();
+  if (ret != ESP_OK) {
+    ESP_LOGW(TAG, "[WARN] SD Card mount failed or no card inserted");
+    return ESP_FAIL;
+  }
+
+  sdmmc_card_t* card = bsp_sdcard_get_handle();
+  if (card == NULL) {
+    ESP_LOGW(TAG, "[WARN] SD Card handle is NULL");
+    return ESP_FAIL;
+  }
+
+  ESP_LOGI(TAG, "[PASS] SD Card mounted successfully");
+  ESP_LOGI(TAG, "[DATA] SD Card Name: %s", card->cid.name);
+  ESP_LOGI(
+      TAG, "[DATA] SD Card Size: %llu MB",
+      ((uint64_t)card->csd.capacity) * card->csd.sector_size / (1024 * 1024));
+
+  xEventGroupSetBits(test_event_group, SDCARD_INIT_BIT);
+  return ESP_OK;
+}
+
+/******************************************************************************
+ * Audio Codec Initialization (14-handheld pattern)
+ *****************************************************************************/
+/**
+ * @brief Initialize global codec handles once (similar to 14-handheld)
+ *
+ * Initializes both speaker and microphone codecs and stores them in global
+ * variables for reuse. This prevents I2S state conflicts from repeated
+ * initialization/deinitialization.
+ */
+static esp_err_t init_audio_codecs(void) {
+  ESP_LOGI(TAG, "[TEST] Initializing Audio Codecs (global handles)...");
+
+  // Initialize speaker codec
+  g_spk_codec = bsp_audio_codec_speaker_init();
+  if (g_spk_codec == NULL) {
+    ESP_LOGE(TAG, "[FAIL] Speaker codec initialization failed");
+    return ESP_FAIL;
+  }
+  ESP_LOGI(TAG, "[PASS] Speaker codec initialized");
+
+  // Initialize microphone codec
+  g_mic_codec = bsp_audio_codec_microphone_init();
+  if (g_mic_codec == NULL) {
+    ESP_LOGE(TAG, "[FAIL] Microphone codec initialization failed");
+    esp_codec_dev_close(g_spk_codec);
+    g_spk_codec = NULL;
+    return ESP_FAIL;
+  }
+  ESP_LOGI(TAG, "[PASS] Microphone codec initialized");
+
+  // Set default volume
+  esp_codec_dev_set_out_vol(g_spk_codec, 60);
+  ESP_LOGI(TAG, "[PASS] Volume set to 60%%");
+
+  xEventGroupSetBits(test_event_group, AUDIO_INIT_BIT);
+  return ESP_OK;
+}
+
+/******************************************************************************
+ * Audio Codec Test (DEPRECATED - kept for reference)
+ *****************************************************************************/
+/*
+ * NOTE: This function is commented out because it conflicts with the global
+ * codec handle approach used in 14-handheld. Repeatedly initializing and
+ * deinitializing codecs causes I2S state conflicts that prevent
+ * recording/playback from working correctly.
+ *
+ * Use init_audio_codecs() instead to initialize global handles once.
+ */
+#if 0
+static esp_err_t test_audio_codec(void) {
+  ESP_LOGI(TAG, "[TEST] Initializing Audio Codec...");
+
+  esp_codec_dev_handle_t codec = bsp_audio_codec_speaker_init();
+  if (codec == NULL) {
+    ESP_LOGE(TAG, "[FAIL] Audio codec initialization failed");
+    return ESP_FAIL;
+  }
+
+  ESP_LOGI(TAG, "[PASS] Audio codec initialized successfully");
+
+  // Set volume
+  ESP_LOGI(TAG, "[TEST] Setting volume to 60%%...");
+  esp_codec_dev_set_out_vol(codec, 60);
+  ESP_LOGI(TAG, "[PASS] Volume set successfully");
+
+  // Test audio playback with a simple tone
+  ESP_LOGI(TAG, "[TEST] Testing audio playback...");
+
+  // Enable power amplifier
+  ESP_LOGI(TAG, "[TEST] Enabling power amplifier...");
+  bsp_io_expander_set_pa_en(1);
+  vTaskDelay(pdMS_TO_TICKS(100));
+
+  // Open codec with sample configuration
+  esp_codec_dev_sample_info_t fs = {
+      .sample_rate = 16000,
+      .channel = 2,
+      .bits_per_sample = 16,
+  };
+
+  esp_err_t ret = esp_codec_dev_open(codec, &fs);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "[FAIL] Failed to open codec: %s", esp_err_to_name(ret));
+    bsp_io_expander_set_pa_en(0);
+    return ret;
+  }
+
+  // Generate a simple 1kHz test tone (0.5 seconds)
+  const int sample_count = 16000 / 2;  // 0.5 seconds at 16kHz
+  int16_t* test_tone =
+      (int16_t*)heap_caps_malloc(sample_count * 2 * sizeof(int16_t),
+                                 MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+  if (test_tone == NULL) {
+    ESP_LOGE(TAG, "[FAIL] Failed to allocate memory for test tone");
+    esp_codec_dev_close(codec);
+    bsp_io_expander_set_pa_en(0);
+    return ESP_ERR_NO_MEM;
+  }
+
+  // Generate 1kHz sine wave (stereo)
+  const float freq = 1000.0;       // 1kHz
+  const float amplitude = 8000.0;  // Moderate volume
+  for (int i = 0; i < sample_count; i++) {
+    float sample = amplitude * sinf(2.0 * M_PI * freq * i / 16000.0);
+    test_tone[i * 2] = (int16_t)sample;      // Left channel
+    test_tone[i * 2 + 1] = (int16_t)sample;  // Right channel
+  }
+
+  // Play the test tone
+  ESP_LOGI(TAG, "[TEST] Playing 1kHz test tone for 0.5 seconds...");
+  ret =
+      esp_codec_dev_write(codec, test_tone, sample_count * 2 * sizeof(int16_t));
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "[FAIL] Failed to play test tone: %s", esp_err_to_name(ret));
+  } else {
+    ESP_LOGI(TAG, "[PASS] Test tone played successfully");
+    vTaskDelay(pdMS_TO_TICKS(600));  // Wait for playback to complete
+  }
+
+  // Cleanup
+  free(test_tone);
+  esp_codec_dev_close(codec);
+  bsp_io_expander_set_pa_en(0);
+  ESP_LOGI(TAG, "[TEST] Power amplifier disabled");
+
+  xEventGroupSetBits(test_event_group, AUDIO_INIT_BIT);
+  return ESP_OK;
+}
+#endif
+
+/******************************************************************************
+ * Camera Test
+ *****************************************************************************/
+#ifdef CONFIG_BSP_CAMERA_SUPPORT
+static esp_err_t test_camera_init(void) {
+  ESP_LOGI(TAG, "[TEST] Initializing Camera...");
+
+  esp_err_t ret = bsp_camera_init();
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "[FAIL] Camera initialization failed: %s",
+             esp_err_to_name(ret));
+    return ret;
+  }
+
+  ESP_LOGI(TAG, "[PASS] Camera initialized successfully");
+
+  // Get camera sensor for configuration
+  sensor_t* sensor = esp_camera_sensor_get();
+  if (sensor != NULL) {
+    // Configure camera settings for optimal preview
+    sensor->set_framesize(sensor, FRAMESIZE_QVGA);  // 320x240
+    sensor->set_pixformat(sensor, PIXFORMAT_RGB565);
+    sensor->set_vflip(sensor, 0);
+
+// GC0308 requires horizontal mirror for correct orientation
+// GC0308_PID is defined in esp_camera sensor.h (typically 0x9B)
+#ifdef GC0308_PID
+    if (sensor->id.PID == GC0308_PID) {
+      sensor->set_hmirror(sensor, 1);  // Enable mirror for GC0308
+      ESP_LOGI(TAG, "[DATA] GC0308 detected, horizontal mirror enabled");
+    } else {
+      sensor->set_hmirror(sensor, 0);
+    }
+#else
+    // Fallback: Check PID value directly (GC0308 PID = 0x9B)
+    if (sensor->id.PID == 0x9B) {
+      sensor->set_hmirror(sensor, 1);  // Enable mirror for GC0308
+      ESP_LOGI(TAG,
+               "[DATA] GC0308 detected (PID=0x9B), horizontal mirror enabled");
+    } else {
+      sensor->set_hmirror(sensor, 0);
+    }
+#endif
+
+    ESP_LOGI(TAG, "[DATA] Camera: QVGA (320x240), RGB565 format");
+  } else {
+    ESP_LOGW(TAG,
+             "[WARN] Camera sensor handle is NULL - skipping configuration");
+  }
+
+  xEventGroupSetBits(test_event_group, CAMERA_INIT_BIT);
+  return ESP_OK;
+}
+
+/**
+ * @brief Camera preview task - zero-copy direct display (14-handheld pattern)
+ *
+ * Directly assigns camera frame buffer to lv_img without copying or conversion.
+ * LVGL's swap_bytes handles endianness automatically for LV_IMG_CF_TRUE_COLOR.
+ */
+static void camera_preview_task(void* pvParameters) {
+  ESP_LOGI(TAG, "[CAMERA] Preview task started");
+
+  while (camera_preview_running) {
+    // Capture camera frame (320x240 RGB565)
+    camera_fb_t* fb = esp_camera_fb_get();
+    if (!fb) {
+      ESP_LOGW(TAG, "[CAMERA] Frame buffer capture failed");
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+
+    // Zero-copy: directly assign camera buffer to image descriptor
+    camera_img_dsc.data = fb->buf;
+
+    // Update LVGL image widget
+    if (camera_img != NULL) {
+      bsp_display_lock(0);
+      lv_img_set_src(camera_img, &camera_img_dsc);
+      bsp_display_unlock();
+    }
+
+    // Return frame buffer to driver
+    esp_camera_fb_return(fb);
+
+    // Limit frame rate to ~30 FPS
+    vTaskDelay(pdMS_TO_TICKS(33));
+  }
+
+  ESP_LOGI(TAG, "[CAMERA] Preview task stopped");
+  camera_preview_task_handle = NULL;
+  vTaskDelete(NULL);
+}
+
+/**
+ * @brief Start camera preview
+ */
+static esp_err_t camera_start_preview(void) {
+  if (camera_preview_running) {
+    ESP_LOGW(TAG, "[CAMERA] Preview already running");
+    return ESP_OK;
+  }
+
+  camera_preview_running = true;
+  xTaskCreatePinnedToCore(camera_preview_task, "camera_preview", 8192, NULL, 5,
+                          &camera_preview_task_handle, 1);
+
+  ESP_LOGI(TAG, "[CAMERA] Preview started");
+  return ESP_OK;
+}
+
+/**
+ * @brief Stop camera preview
+ */
+static esp_err_t camera_stop_preview(void) {
+  if (!camera_preview_running) {
+    return ESP_OK;
+  }
+
+  camera_preview_running = false;
+
+  // Wait for task to finish
+  while (camera_preview_task_handle != NULL) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+
+  ESP_LOGI(TAG, "[CAMERA] Preview stopped");
+  return ESP_OK;
+}
+#endif  // CONFIG_BSP_CAMERA_SUPPORT
+
+/******************************************************************************
+ * Microphone Test
+ *****************************************************************************/
+static esp_err_t test_microphone_record(void) {
+  ESP_LOGI(TAG, "[MIC] Starting microphone recording test...");
+
+  // Check if global codec handle is available
+  if (g_mic_codec == NULL) {
+    ESP_LOGE(TAG, "[FAIL] Microphone codec not initialized");
+    if (mic_status_label) {
+      bsp_display_lock(0);
+      lv_label_set_text(mic_status_label, "Mic: Not Initialized!");
+      lv_obj_set_style_text_color(mic_status_label, lv_color_hex(0xFF0000),
+                                  LV_PART_MAIN);
+      bsp_display_unlock();
+    }
+    return ESP_FAIL;
+  }
+
+  // Configure recording parameters
+  esp_codec_dev_sample_info_t fs = {
+      .sample_rate = 16000,
+      .channel = 2,
+      .bits_per_sample = 16,
+  };
+
+  esp_err_t ret = esp_codec_dev_open(g_mic_codec, &fs);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "[FAIL] Failed to open microphone codec: %s",
+             esp_err_to_name(ret));
+    return ret;
+  }
+
+  // Allocate buffer for 3 seconds of audio
+  mic_record_size =
+      16000 * 2 * 2 * 3;  // 16kHz * 2 channels * 2 bytes * 3 seconds
+  if (mic_record_buffer) {
+    heap_caps_free(mic_record_buffer);
+  }
+  mic_record_buffer =
+      (int16_t*)heap_caps_malloc(mic_record_size, MALLOC_CAP_SPIRAM);
+  if (mic_record_buffer == NULL) {
+    ESP_LOGE(TAG, "[FAIL] Failed to allocate recording buffer");
+    esp_codec_dev_close(g_mic_codec);
+    return ESP_ERR_NO_MEM;
+  }
+
+  // Update status label
+  if (mic_status_label) {
+    bsp_display_lock(0);
+    lv_label_set_text(mic_status_label, "Recording... (3s)");
+    bsp_display_unlock();
+  }
+
+  // Record audio
+  ESP_LOGI(TAG, "[MIC] Recording 3 seconds...");
+  ret = esp_codec_dev_read(g_mic_codec, mic_record_buffer, mic_record_size);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "[FAIL] Recording failed: %s", esp_err_to_name(ret));
+    esp_codec_dev_close(g_mic_codec);
+    return ret;
+  }
+
+  ESP_LOGI(TAG, "[PASS] Recording completed successfully");
+  ESP_LOGI(TAG, "[DATA] Recorded %zu bytes (3 seconds at 16kHz stereo)",
+           mic_record_size);
+
+  // Update status label
+  if (mic_status_label) {
+    bsp_display_lock(0);
+    lv_label_set_text(mic_status_label, "Recording Complete!");
+    bsp_display_unlock();
+  }
+
+  esp_codec_dev_close(g_mic_codec);
+  xEventGroupSetBits(test_event_group, MIC_INIT_BIT);
+  return ESP_OK;
+}
+
+static esp_err_t test_microphone_playback(void) {
+  if (mic_record_buffer == NULL || mic_record_size == 0) {
+    ESP_LOGW(TAG, "[MIC] No recorded audio to playback");
+    return ESP_FAIL;
+  }
+
+  // Check if global codec handle is available
+  if (g_spk_codec == NULL) {
+    ESP_LOGE(TAG, "[FAIL] Speaker codec not initialized");
+    return ESP_FAIL;
+  }
+
+  ESP_LOGI(TAG, "[MIC] Playing back recorded audio...");
+
+  // Configure playback parameters (same as recording)
+  esp_codec_dev_sample_info_t fs = {
+      .sample_rate = 16000,
+      .channel = 2,
+      .bits_per_sample = 16,
+  };
+
+  esp_err_t ret = esp_codec_dev_open(g_spk_codec, &fs);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "[FAIL] Failed to open speaker codec: %s",
+             esp_err_to_name(ret));
+    return ret;
+  }
+
+  // Set volume
+  esp_codec_dev_set_out_vol(g_spk_codec, 60);
+
+  // Enable power amplifier
+  bsp_io_expander_set_pa_en(1);
+  vTaskDelay(pdMS_TO_TICKS(100));
+
+  // Update status label
+  if (mic_status_label) {
+    bsp_display_lock(0);
+    lv_label_set_text(mic_status_label, "Playing...");
+    bsp_display_unlock();
+  }
+
+  // Playback recorded audio
+  ESP_LOGI(TAG, "[MIC] Playing recorded audio...");
+  ret = esp_codec_dev_write(g_spk_codec, mic_record_buffer, mic_record_size);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "[FAIL] Playback failed: %s", esp_err_to_name(ret));
+  } else {
+    ESP_LOGI(TAG, "[PASS] Playback completed");
+  }
+
+  // Wait for playback to complete
+  vTaskDelay(pdMS_TO_TICKS(3100));
+
+  // Update status label
+  if (mic_status_label) {
+    bsp_display_lock(0);
+    lv_label_set_text(mic_status_label, "Playback Complete!");
+    bsp_display_unlock();
+  }
+
+  // Cleanup
+  bsp_io_expander_set_pa_en(0);
+  esp_codec_dev_close(g_spk_codec);
+
+  return ESP_OK;
+}
+
+/******************************************************************************
+ * UI Test Interface
+ *****************************************************************************/
+
+/**
+ * @brief Rotation button event callback
+ */
+static void rotation_button_cb(lv_event_t* e) {
+  lv_event_code_t code = lv_event_get_code(e);
+  if (code == LV_EVENT_CLICKED && g_disp != NULL) {
+    lv_disp_rotation_t rotation =
+        (lv_disp_rotation_t)(uintptr_t)lv_event_get_user_data(e);
+
+    const char* rotation_names[] = {"0°", "90°", "180°", "270°"};
+    ESP_LOGI(TAG, "[ROTATION] Rotating display to %s",
+             rotation_names[rotation]);
+
+    bsp_display_lock(0);
+    bsp_display_rotate(g_disp, rotation);
+    bsp_display_unlock();
+
+    ESP_LOGI(TAG, "[ROTATION] Display rotated. Touch to test alignment.");
+  }
+}
+
+/**
+ * @brief Screen touch event callback - shows touch coordinates
+ */
+static void screen_event_cb(lv_event_t* e) {
+  lv_event_code_t code = lv_event_get_code(e);
+
+  if (code == LV_EVENT_PRESSED) {
+    lv_indev_t* indev = lv_indev_get_act();
+    if (indev) {
+      lv_point_t point;
+      lv_indev_get_point(indev, &point);
+      ESP_LOGI(TAG, "[TOUCH] Screen pressed at X=%d, Y=%d", point.x, point.y);
+    }
+  } else if (code == LV_EVENT_RELEASED) {
+    ESP_LOGI(TAG, "[TOUCH] Screen released");
+  }
+}
+
+#ifdef CONFIG_BSP_CAMERA_SUPPORT
+/**
+ * @brief Camera preview button callback
+ */
+static void camera_preview_btn_cb(lv_event_t* e) {
+  lv_event_code_t code = lv_event_get_code(e);
+  if (code == LV_EVENT_CLICKED) {
+    lv_obj_t* btn = lv_event_get_target(e);
+    lv_obj_t* label = lv_obj_get_child(btn, 0);
+
+    if (camera_preview_running) {
+      camera_stop_preview();
+      lv_label_set_text(label, "Start Preview");
+      // Hide image when preview stops
+      if (camera_img) {
+        bsp_display_lock(0);
+        lv_obj_add_flag(camera_img, LV_OBJ_FLAG_HIDDEN);
+        bsp_display_unlock();
+      }
+    } else {
+      camera_start_preview();
+      lv_label_set_text(label, "Stop Preview");
+      // Show image when preview starts
+      if (camera_img) {
+        bsp_display_lock(0);
+        lv_obj_clear_flag(camera_img, LV_OBJ_FLAG_HIDDEN);
+        bsp_display_unlock();
+      }
+    }
+  }
+}
+#endif
+
+/**
+ * @brief Microphone record button callback
+ */
+static void mic_record_btn_cb(lv_event_t* e) {
+  lv_event_code_t code = lv_event_get_code(e);
+  if (code == LV_EVENT_CLICKED) {
+    test_microphone_record();
+  }
+}
+
+/**
+ * @brief Microphone playback button callback
+ */
+static void mic_playback_btn_cb(lv_event_t* e) {
+  lv_event_code_t code = lv_event_get_code(e);
+  if (code == LV_EVENT_CLICKED) {
+    test_microphone_playback();
+  }
+}
+
+static void create_test_ui(void) {
+  // Lock LVGL mutex
+  bsp_display_lock(0);
+
+  // Get active screen
+  lv_obj_t* scr = lv_scr_act();
+  lv_obj_set_style_bg_color(scr, lv_color_hex(0x003a57), LV_PART_MAIN);
+
+  // Create compact title label
+  lv_obj_t* title = lv_label_create(scr);
+  lv_label_set_text(title, "Cyber Audio Box BSP");
+  lv_obj_set_style_text_color(title, lv_color_white(), LV_PART_MAIN);
+  lv_obj_set_style_text_font(title, &lv_font_montserrat_14, LV_PART_MAIN);
+  lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 3);
+
+  // Create tabview (320x215 to fit below title)
+  lv_obj_t* tabview = lv_tabview_create(scr);
+  lv_obj_set_size(tabview, 320, 215);
+  lv_obj_align(tabview, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_set_style_bg_color(tabview, lv_color_hex(0x003a57), LV_PART_MAIN);
+
+  // Add tabs
+  lv_obj_t* tab_status = lv_tabview_add_tab(tabview, "Status");
+  lv_obj_t* tab_camera = lv_tabview_add_tab(tabview, "Camera");
+  lv_obj_t* tab_audio = lv_tabview_add_tab(tabview, "Audio");
+
+  // ====================================================================
+  // Tab 1: System Status
+  // ====================================================================
+  lv_obj_set_style_bg_color(tab_status, lv_color_hex(0x003a57), LV_PART_MAIN);
+
+  // Status information (compact 2-column layout)
+  lv_obj_t* status_label = lv_label_create(tab_status);
+  lv_obj_set_style_text_color(status_label, lv_color_white(), LV_PART_MAIN);
+  lv_obj_set_style_text_font(status_label, &lv_font_montserrat_14,
+                             LV_PART_MAIN);
+  lv_obj_align(status_label, LV_ALIGN_TOP_LEFT, 10, 10);
+
+  char status_text[256];
+  snprintf(status_text, sizeof(status_text),
+           "LCD:    %s  Touch: %s\n"
+           "SD:     %s  IMU:   %s\n"
+           "Camera: %s  Mic:   %s",
+           (test_event_group &&
+            (xEventGroupGetBits(test_event_group) & LCD_INIT_BIT))
+               ? "OK"
+               : "FAIL",
+           (test_event_group &&
+            (xEventGroupGetBits(test_event_group) & TOUCH_INIT_BIT))
+               ? "OK"
+               : "FAIL",
+           (test_event_group &&
+            (xEventGroupGetBits(test_event_group) & SDCARD_INIT_BIT))
+               ? "OK"
+               : "WARN",
+           (test_event_group &&
+            (xEventGroupGetBits(test_event_group) & IMU_INIT_BIT))
+               ? "OK"
+               : "FAIL",
+           (test_event_group &&
+            (xEventGroupGetBits(test_event_group) & CAMERA_INIT_BIT))
+               ? "OK"
+               : "N/A",
+           (test_event_group &&
+            (xEventGroupGetBits(test_event_group) & MIC_INIT_BIT))
+               ? "OK"
+               : "N/A");
+  lv_label_set_text(status_label, status_text);
+
+  // Rotation buttons (2x2 layout) in Tab 1
+  const lv_disp_rotation_t rotations[] = {
+      LV_DISPLAY_ROTATION_0, LV_DISPLAY_ROTATION_90, LV_DISPLAY_ROTATION_180,
+      LV_DISPLAY_ROTATION_270};
+  const char* rotation_labels[] = {"0°", "90°", "180°", "270°"};
+
+  lv_obj_t* rot_title = lv_label_create(tab_status);
+  lv_label_set_text(rot_title, "Screen Rotation:");
+  lv_obj_set_style_text_color(rot_title, lv_color_hex(0xFFFF00), LV_PART_MAIN);
+  lv_obj_set_style_text_font(rot_title, &lv_font_montserrat_14, LV_PART_MAIN);
+  lv_obj_align(rot_title, LV_ALIGN_TOP_LEFT, 10, 65);
+
+  for (int i = 0; i < 4; i++) {
+    lv_obj_t* rot_btn = lv_btn_create(tab_status);
+    lv_obj_set_size(rot_btn, 65, 35);
+
+    // 2x2 layout: row = i/2, col = i%2
+    int x_offset = 15 + (i % 2) * 75;  // Column position
+    int y_offset = 90 + (i / 2) * 45;  // Row position
+    lv_obj_set_pos(rot_btn, x_offset, y_offset);
+
+    lv_obj_add_event_cb(rot_btn, rotation_button_cb, LV_EVENT_CLICKED,
+                        (void*)(uintptr_t)rotations[i]);
+
+    lv_obj_t* rot_label = lv_label_create(rot_btn);
+    lv_label_set_text(rot_label, rotation_labels[i]);
+    lv_obj_center(rot_label);
+  }
+
+  // Touch instruction in Tab 1
+  lv_obj_t* info = lv_label_create(tab_status);
+  lv_label_set_text(info, "Touch screen to test");
+  lv_obj_set_style_text_color(info, lv_color_hex(0x00FF00), LV_PART_MAIN);
+  lv_obj_set_style_text_font(info, &lv_font_montserrat_14, LV_PART_MAIN);
+  lv_obj_align(info, LV_ALIGN_BOTTOM_MID, 0, -5);
+
+  // ====================================================================
+  // Tab 2: Camera
+  // ====================================================================
+#ifdef CONFIG_BSP_CAMERA_SUPPORT
+  lv_obj_set_style_bg_color(tab_camera, lv_color_hex(0x003a57), LV_PART_MAIN);
+
+  // Camera image widget (14-handheld zero-copy pattern)
+  // Full 320x240 display using direct buffer pointer
+  camera_img = lv_img_create(tab_camera);
+
+  if (camera_img != NULL) {
+    // Initially set to NULL (will be updated by camera_preview_task)
+    lv_img_set_src(camera_img, &camera_img_dsc);
+    lv_obj_align(camera_img, LV_ALIGN_TOP_MID, 0, 5);
+    lv_obj_add_flag(camera_img, LV_OBJ_FLAG_HIDDEN);  // Initially hidden
+  }
+
+  // Camera status label (shown when not previewing)
+  lv_obj_t* camera_status = lv_label_create(tab_camera);
+  lv_label_set_text(camera_status,
+                    "Camera Ready\n\nPress button to start preview");
+  lv_obj_set_style_text_color(camera_status, lv_color_white(), LV_PART_MAIN);
+  lv_obj_set_style_text_font(camera_status, &lv_font_montserrat_14,
+                             LV_PART_MAIN);
+  lv_obj_set_style_text_align(camera_status, LV_TEXT_ALIGN_CENTER,
+                              LV_PART_MAIN);
+  lv_obj_align(camera_status, LV_ALIGN_CENTER, 0, -10);
+
+  // Camera preview button
+  lv_obj_t* camera_btn = lv_btn_create(tab_camera);
+  lv_obj_set_size(camera_btn, 140, 40);
+  lv_obj_align(camera_btn, LV_ALIGN_BOTTOM_MID, 0, -5);
+  lv_obj_add_event_cb(camera_btn, camera_preview_btn_cb, LV_EVENT_CLICKED,
+                      NULL);
+
+  lv_obj_t* camera_btn_label = lv_label_create(camera_btn);
+  lv_label_set_text(camera_btn_label, "Start Preview");
+  lv_obj_center(camera_btn_label);
+#else
+  // Camera not available message
+  lv_obj_t* camera_na = lv_label_create(tab_camera);
+  lv_label_set_text(camera_na, "Camera support\nnot enabled");
+  lv_obj_set_style_text_color(camera_na, lv_color_hex(0xFF8800), LV_PART_MAIN);
+  lv_obj_set_style_text_align(camera_na, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+  lv_obj_center(camera_na);
+#endif
+
+  // ====================================================================
+  // Tab 3: Audio (Microphone & Speaker)
+  // ====================================================================
+  lv_obj_set_style_bg_color(tab_audio, lv_color_hex(0x003a57), LV_PART_MAIN);
+
+  // Microphone section title
+  lv_obj_t* mic_title = lv_label_create(tab_audio);
+  lv_label_set_text(mic_title, "Microphone Test");
+  lv_obj_set_style_text_color(mic_title, lv_color_hex(0xFFFF00), LV_PART_MAIN);
+  lv_obj_set_style_text_font(mic_title, &lv_font_montserrat_14, LV_PART_MAIN);
+  lv_obj_align(mic_title, LV_ALIGN_TOP_MID, 0, 10);
+
+  // Microphone status label
+  mic_status_label = lv_label_create(tab_audio);
+  lv_label_set_text(mic_status_label, "Status: Ready");
+  lv_obj_set_style_text_color(mic_status_label, lv_color_hex(0x00FF00),
+                              LV_PART_MAIN);
+  lv_obj_set_style_text_font(mic_status_label, &lv_font_montserrat_14,
+                             LV_PART_MAIN);
+  lv_obj_align(mic_status_label, LV_ALIGN_TOP_LEFT, 10, 40);
+
+  // Record button
+  lv_obj_t* mic_record_btn = lv_btn_create(tab_audio);
+  lv_obj_set_size(mic_record_btn, 130, 40);
+  lv_obj_align(mic_record_btn, LV_ALIGN_CENTER, 0, -20);
+  lv_obj_add_event_cb(mic_record_btn, mic_record_btn_cb, LV_EVENT_CLICKED,
+                      NULL);
+
+  lv_obj_t* mic_record_label = lv_label_create(mic_record_btn);
+  lv_label_set_text(mic_record_label, "Record (3s)");
+  lv_obj_center(mic_record_label);
+
+  // Playback button
+  lv_obj_t* mic_play_btn = lv_btn_create(tab_audio);
+  lv_obj_set_size(mic_play_btn, 130, 40);
+  lv_obj_align(mic_play_btn, LV_ALIGN_CENTER, 0, 30);
+  lv_obj_add_event_cb(mic_play_btn, mic_playback_btn_cb, LV_EVENT_CLICKED,
+                      NULL);
+
+  lv_obj_t* mic_play_label = lv_label_create(mic_play_btn);
+  lv_label_set_text(mic_play_label, "Playback");
+  lv_obj_center(mic_play_label);
+
+  // Instruction text
+  lv_obj_t* mic_info = lv_label_create(tab_audio);
+  lv_label_set_text(
+      mic_info, "1. Press Record to capture 3s\n2. Press Playback to hear it");
+  lv_obj_set_style_text_color(mic_info, lv_color_white(), LV_PART_MAIN);
+  lv_obj_set_style_text_font(mic_info, &lv_font_montserrat_14, LV_PART_MAIN);
+  lv_obj_set_style_text_align(mic_info, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+  lv_obj_align(mic_info, LV_ALIGN_BOTTOM_MID, 0, -10);
+
+  // ====================================================================
+  // Global screen touch events
+  // ====================================================================
+  lv_obj_add_event_cb(scr, screen_event_cb, LV_EVENT_PRESSED, NULL);
+  lv_obj_add_event_cb(scr, screen_event_cb, LV_EVENT_RELEASED, NULL);
+
+  // Unlock LVGL mutex
+  bsp_display_unlock();
+
+  ESP_LOGI(TAG, "[UI] Tabview interface created (Status, Camera, Audio)");
+}
+
+/******************************************************************************
+ * IMU Monitor Task
+ *****************************************************************************/
+static void imu_monitor_task(void* pvParameters) {
+  // Wait for IMU initialization
+  xEventGroupWaitBits(test_event_group, IMU_INIT_BIT, pdFALSE, pdFALSE,
+                      portMAX_DELAY);
+
+  bsp_imu_data_t imu_data;
+
+  while (1) {
+    if (bsp_imu_read(&imu_data) == ESP_OK) {
+      ESP_LOGI(
+          TAG,
+          "[IMU] Accel: [%.2f, %.2f, %.2f] g | Gyro: [%.2f, %.2f, %.2f] dps",
+          imu_data.acc_x, imu_data.acc_y, imu_data.acc_z, imu_data.gyro_x,
+          imu_data.gyro_y, imu_data.gyro_z);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(2000));  // Update every 2 seconds
+  }
+}
+
+/******************************************************************************
+ * Main Application
+ *****************************************************************************/
+void app_main(void) {
+  esp_err_t ret;
+
+  ESP_LOGI(TAG, "========================================");
+  ESP_LOGI(TAG, "   Cyber Audio Box BSP Test Program");
+  ESP_LOGI(TAG, "========================================");
+
+  // Initialize NVS
+  ret = nvs_flash_init();
+  if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
+      ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+    ESP_ERROR_CHECK(nvs_flash_erase());
+    ret = nvs_flash_init();
+  }
+  ESP_ERROR_CHECK(ret);
+
+  // Create event group
+  test_event_group = xEventGroupCreate();
+
+  /* Use unified board initialization - initializes I2C, IO Expander, and IMU */
+  ESP_LOGI(TAG, "\n========== Board Initialization ==========");
+  ret = bsp_board_init();
+  if (ret == ESP_OK) {
+    ESP_LOGI(TAG, "[PASS] Board initialization completed");
+    xEventGroupSetBits(test_event_group, IO_EXP_INIT_BIT | IMU_INIT_BIT);
+  } else {
+    ESP_LOGE(TAG, "[FAIL] Board initialization failed");
+  }
+
+  // Test 1: IMU Sensor (initialized by bsp_board_init)
+  ESP_LOGI(TAG, "\n========== Test 1: IMU Sensor ==========");
+  test_imu_sensor();
+
+  // Test 2: Display
+  ESP_LOGI(TAG, "\n========== Test 2: Display ==========");
+  test_display();
+
+  // Test 3: Touch
+  ESP_LOGI(TAG, "\n========== Test 3: Touch ==========");
+  test_touch();
+
+  // Test 4: SD Card
+  ESP_LOGI(TAG, "\n========== Test 4: SD Card ==========");
+  test_sdcard();
+
+  // Test 5: Audio Codec (Initialize global handles)
+  ESP_LOGI(TAG, "\n========== Test 5: Audio Codec ==========");
+  init_audio_codecs();
+
+#ifdef CONFIG_BSP_CAMERA_SUPPORT
+  // Test 6: Camera
+  ESP_LOGI(TAG, "\n========== Test 6: Camera ==========");
+  test_camera_init();
+#endif
+
+  // Note: Microphone test is triggered via UI buttons
+
+  // Create Test UI
+  ESP_LOGI(TAG, "\n========== Creating Test UI ==========");
+  create_test_ui();
+
+  // Start IMU monitor task
+  xTaskCreatePinnedToCore(imu_monitor_task, "imu_monitor", 4096, NULL, 5, NULL,
+                          1);
+
+  ESP_LOGI(TAG, "\n========== All Tests Completed ==========");
+
+  // Main loop - monitor memory usage
+  while (1) {
+    display_memory_usage();
+    vTaskDelay(pdMS_TO_TICKS(10000));  // Every 10 seconds
+  }
+}

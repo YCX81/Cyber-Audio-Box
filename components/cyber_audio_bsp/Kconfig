@@ -96,4 +96,13 @@ menu "Board Support Package(CYBER_AUDIO_BOX)"
         range 0 1
         help
             ESP32S3 has two I2S peripherals, pick the one you want to use.
+
+    menu "Camera"
+        config BSP_CAMERA_SUPPORT
+            bool "Enable camera support (OV2640)"
+            default y
+            help
+                Enable OV2640 camera support. The camera uses DVP interface.
+                Requires esp32-camera component.
+    endmenu
 endmenu

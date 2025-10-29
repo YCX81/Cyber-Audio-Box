@@ -4,29 +4,31 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "bsp/cyber_audio_box_bsp.h"
+
 #include <string.h>
 
-#include "bsp/cyber_audio_box.h"
 #include "bsp/display.h"
 #include "bsp/touch.h"
 #include "bsp_err_check.h"
 #include "button_gpio.h"
 #include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_codec_dev_defaults.h"
 #include "esp_err.h"
-#include "esp_lcd_ili9341.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
-#include "esp_lcd_touch_gt911.h"
-#include "esp_lcd_touch_tt21100.h"
+#include "esp_lcd_touch_ft5x06.h"
 #include "esp_log.h"
 #include "esp_spiffs.h"
 #include "esp_vfs_fat.h"
-#include "iot_button.h
+#include "iot_button.h"
+#include "PCA9557.h"  // IO Expander (zqxy/pca9557 - compatible with I2C master API)
+#include "qmi8658.h"  // IMU Sensor
 
 static const char* TAG = "CYBER_AUDIO_BOX";
 
@@ -34,32 +36,6 @@ static const char* TAG = "CYBER_AUDIO_BOX";
 _Static_assert(CONFIG_ESP_LCD_TOUCH_MAX_BUTTONS > 0,
                "Touch buttons must be supported for this BSP");
 /** @endcond */
-
-static const ili9341_lcd_init_cmd_t vendor_specific_init[] = {
-    {0xC8, (uint8_t[]){0xFF, 0x93, 0x42}, 3, 0},
-    {0xC0, (uint8_t[]){0x0E, 0x0E}, 2, 0},
-    {0xC5, (uint8_t[]){0xD0}, 1, 0},
-    {0xC1, (uint8_t[]){0x02}, 1, 0},
-    {0xB4, (uint8_t[]){0x02}, 1, 0},
-    {0xE0,
-     (uint8_t[]){0x00, 0x03, 0x08, 0x06, 0x13, 0x09, 0x39, 0x39, 0x48, 0x02,
-                 0x0a, 0x08, 0x17, 0x17, 0x0F},
-     15, 0},
-    {0xE1,
-     (uint8_t[]){0x00, 0x28, 0x29, 0x01, 0x0d, 0x03, 0x3f, 0x33, 0x52, 0x04,
-                 0x0f, 0x0e, 0x37, 0x38, 0x0F},
-     15, 0},
-
-    {0xB1, (uint8_t[]){00, 0x1B}, 2, 0},
-    {0x36, (uint8_t[]){0x08}, 1, 0},
-    {0x3A, (uint8_t[]){0x55}, 1, 0},
-    {0xB7, (uint8_t[]){0x06}, 1, 0},
-
-    {0x11, (uint8_t[]){0}, 0x80, 0},
-    {0x29, (uint8_t[]){0}, 0x80, 0},
-
-    {0, (uint8_t[]){0}, 0xff, 0},
-};
 
 #if (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
 static lv_display_t* disp;
@@ -83,9 +59,20 @@ static bool spi_sd_initialized = false;
 static i2c_master_bus_handle_t i2c_handle = NULL;
 static bool i2c_initialized = false;
 
+// PCA9557 IO Expander handle (zqxy/pca9557 - uses I2C master API)
+static i2c_master_dev_handle_t pca9557_handle = NULL;
+static bool pca9557_initialized = false;
+
+// QMI8658 IMU sensor handle
+static qmi8658_dev_t qmi8658_dev = {0};
+static bool qmi8658_initialized = false;
+
 // This is just a wrapper to get function signature for espressif/button API
+// NOTE: Button support disabled for now - button API v3 has different structure
+// All button-related code commented out until proper v3 API migration
+/*
 // callback
-static uint8_t bsp_get_main_button(button_driver_t* button_driver);
+static uint8_t bsp_get_main_button(void* button_driver);
 
 typedef enum { BSP_BUTTON_TYPE_GPIO, BSP_BUTTON_TYPE_CUSTOM } bsp_button_type_t;
 
@@ -97,24 +84,14 @@ typedef struct {
   } cfg;
 } bsp_button_config_t;
 
+// Cyber Audio Box only has touch screen buttons, no physical buttons
 static const bsp_button_config_t bsp_button_config[BSP_BUTTON_NUM] = {
-    {.type = BSP_BUTTON_TYPE_GPIO,
-     .cfg.gpio =
-         {
-             .gpio_num = BSP_BUTTON_CONFIG_IO,
-             .active_level = 0,
-         }},
-    {.type = BSP_BUTTON_TYPE_GPIO,
-     .cfg.gpio =
-         {
-             .gpio_num = BSP_BUTTON_MUTE_IO,
-             .active_level = 0,
-         }},
     {.type = BSP_BUTTON_TYPE_CUSTOM,
      .cfg.custom = {.enable_power_save = false,
                     .get_key_level = bsp_get_main_button,
                     .enter_power_save = NULL,
                     .del = NULL}}};
+*/
 
 esp_err_t bsp_i2c_init(void) {
   /* I2C was initialized before */
@@ -145,8 +122,49 @@ i2c_master_bus_handle_t bsp_i2c_get_handle(void) {
   return i2c_handle;
 }
 
+// Unused helper function - commented out to avoid warnings
+/*
 static esp_err_t bsp_i2c_device_probe(uint8_t addr) {
   return i2c_master_probe(i2c_handle, addr, 100);
+}
+*/
+
+/******************************************************************************
+ * Board Initialization - One-call setup for all peripherals
+ *****************************************************************************/
+
+esp_err_t bsp_board_init(void) {
+  esp_err_t ret = ESP_OK;
+
+  ESP_LOGI(TAG, "Initializing Cyber Audio Box board peripherals...");
+
+  /* Step 1: Initialize I2C bus (shared by all I2C devices) */
+  ret = bsp_i2c_init();
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "I2C initialization failed: %s", esp_err_to_name(ret));
+    return ret;
+  }
+  ESP_LOGI(TAG, "I2C bus initialized");
+
+  /* Step 2: Initialize IO Expander (required for LCD CS, PA EN, Camera control) */
+  ret = bsp_io_expander_init();
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "IO Expander initialization failed: %s", esp_err_to_name(ret));
+    return ret;
+  }
+  ESP_LOGI(TAG, "PCA9557 IO Expander initialized");
+
+  /* Step 3: Initialize IMU Sensor (optional, continue if fails) */
+  ret = bsp_imu_init();
+  if (ret != ESP_OK) {
+    ESP_LOGW(TAG, "IMU initialization failed (optional): %s", esp_err_to_name(ret));
+    // Don't return error - IMU is optional
+  } else {
+    ESP_LOGI(TAG, "QMI8658 IMU Sensor initialized");
+  }
+
+  ESP_LOGI(TAG, "Board initialization completed successfully");
+  return ESP_OK;
 }
 
 esp_err_t bsp_spiffs_mount(void) {
@@ -204,18 +222,14 @@ void bsp_sdcard_sdmmc_get_slot(const int slot, sdmmc_slot_config_t* config) {
   assert(config);
   memset(config, 0, sizeof(sdmmc_slot_config_t));
 
-  /* SD card is connected to Slot 0 pins. Slot 0 uses IO MUX, so not specifying
-   * the pins here */
+  /* SD card uses 1-bit SDMMC mode */
   config->cd = SDMMC_SLOT_NO_CD;
   config->wp = SDMMC_SLOT_NO_WP;
   config->cmd = BSP_SD_CMD;
   config->clk = BSP_SD_CLK;
   config->d0 = BSP_SD_D0;
-  config->d1 = BSP_SD_D1;
-  config->d2 = BSP_SD_D2;
-  config->d3 = BSP_SD_D3;
-  config->width = 4;
-  config->flags = 0;
+  config->width = 1;  // 1-bit mode
+  config->flags = SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
 }
 
 void bsp_sdcard_sdspi_get_slot(const spi_host_device_t spi_host,
@@ -246,12 +260,7 @@ esp_err_t bsp_sdcard_sdmmc_mount(bsp_sdcard_cfg_t* cfg) {
       .allocation_unit_size = 16 * 1024};
   assert(cfg);
 
-  gpio_config_t power_gpio_config = {.mode = GPIO_MODE_OUTPUT,
-                                     .pin_bit_mask = 1ULL << BSP_SD_POWER};
-  ESP_ERROR_CHECK(gpio_config(&power_gpio_config));
-
-  /* SD card power on first */
-  ESP_ERROR_CHECK(gpio_set_level(BSP_SD_POWER, 0));
+  /* Cyber Audio Box: No SD power control pin */
 
   if (!cfg->mount) {
     cfg->mount = &mount_config;
@@ -289,12 +298,7 @@ esp_err_t bsp_sdcard_sdspi_mount(bsp_sdcard_cfg_t* cfg) {
       .allocation_unit_size = 16 * 1024};
   assert(cfg);
 
-  gpio_config_t power_gpio_config = {.mode = GPIO_MODE_OUTPUT,
-                                     .pin_bit_mask = 1ULL << BSP_SD_POWER};
-  ESP_ERROR_CHECK(gpio_config(&power_gpio_config));
-
-  /* SD card power on first */
-  ESP_ERROR_CHECK(gpio_set_level(BSP_SD_POWER, 0));
+  /* Cyber Audio Box: No SD power control pin */
 
   ESP_LOGD(TAG, "Initialize SPI bus");
   const spi_bus_config_t buscfg = {
@@ -349,7 +353,7 @@ esp_err_t bsp_sdcard_unmount(void) {
     spi_sd_initialized = false;
   }
 
-  gpio_reset_pin(BSP_SD_POWER);
+  /* Cyber Audio Box: No SD power control pin */
 
   return ret;
 }
@@ -417,7 +421,7 @@ esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void) {
 
   audio_codec_i2c_cfg_t i2c_cfg = {
       .port = BSP_I2C_NUM,
-      .addr = ES7210_CODEC_DEFAULT_ADDR,
+      .addr = 0x82,  // Hardware-specific ES7210 address (ADDR pin tied high)
       .bus_handle = i2c_handle,
   };
   const audio_codec_ctrl_if_t* i2c_ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
@@ -425,9 +429,14 @@ esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void) {
 
   es7210_codec_cfg_t es7210_cfg = {
       .ctrl_if = i2c_ctrl_if,
+      .mic_selected = ES7210_SEL_MIC1 | ES7210_SEL_MIC2 | ES7210_SEL_MIC3 | ES7210_SEL_MIC4,
   };
   const audio_codec_if_t* es7210_dev = es7210_codec_new(&es7210_cfg);
-  BSP_NULL_CHECK(es7210_dev, NULL);
+  // ES7210 microphone may not be populated on all boards - return NULL gracefully
+  if (es7210_dev == NULL) {
+    ESP_LOGW(TAG, "ES7210 microphone codec initialization failed - hardware may not be populated");
+    return NULL;
+  }
 
   esp_codec_dev_cfg_t codec_es7210_dev_cfg = {
       .dev_type = ESP_CODEC_DEV_TYPE_IN,
@@ -443,24 +452,37 @@ esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void) {
 #define LCD_LEDC_CH CONFIG_BSP_DISPLAY_BRIGHTNESS_LEDC_CH
 
 esp_err_t bsp_display_brightness_init(void) {
+  static bool backlight_initialized = false;
+
+  // Prevent duplicate initialization
+  if (backlight_initialized) {
+    ESP_LOGD(TAG, "Backlight already initialized, skipping");
+    return ESP_OK;
+  }
+
   // Setup LEDC peripheral for PWM backlight control
   const ledc_channel_config_t LCD_backlight_channel = {
       .gpio_num = BSP_LCD_BACKLIGHT,
       .speed_mode = LEDC_LOW_SPEED_MODE,
       .channel = LCD_LEDC_CH,
       .intr_type = LEDC_INTR_DISABLE,
-      .timer_sel = 1,
+      .timer_sel = 0,  // Use Timer 0 (standard configuration)
       .duty = 0,
-      .hpoint = 0};
+      .hpoint = 0,
+      .flags.output_invert = true  // Critical for correct backlight control
+  };
   const ledc_timer_config_t LCD_backlight_timer = {
       .speed_mode = LEDC_LOW_SPEED_MODE,
       .duty_resolution = LEDC_TIMER_10_BIT,
-      .timer_num = 1,
+      .timer_num = 0,  // Use Timer 0 (standard configuration)
       .freq_hz = 5000,
       .clk_cfg = LEDC_AUTO_CLK};
 
   BSP_ERROR_CHECK_RETURN_ERR(ledc_timer_config(&LCD_backlight_timer));
   BSP_ERROR_CHECK_RETURN_ERR(ledc_channel_config(&LCD_backlight_channel));
+
+  backlight_initialized = true;
+  ESP_LOGI(TAG, "LCD backlight initialized");
 
   return ESP_OK;
 }
@@ -514,8 +536,12 @@ esp_err_t bsp_display_new(const bsp_display_config_t* config,
   ESP_RETURN_ON_ERROR(bsp_display_brightness_init(), TAG,
                       "Brightness init failed");
 
-  /* Initilize I2C */
+  /* Initialize I2C */
   BSP_ERROR_CHECK_RETURN_ERR(bsp_i2c_init());
+
+  /* Initialize IO Expander (required for LCD CS control) */
+  ESP_RETURN_ON_ERROR(bsp_io_expander_init(), TAG,
+                      "IO Expander init failed");
 
   ESP_LOGD(TAG, "Initialize SPI bus");
   const spi_bus_config_t buscfg = {
@@ -537,7 +563,7 @@ esp_err_t bsp_display_new(const bsp_display_config_t* config,
       .pclk_hz = BSP_LCD_PIXEL_CLOCK_HZ,
       .lcd_cmd_bits = LCD_CMD_BITS,
       .lcd_param_bits = LCD_PARAM_BITS,
-      .spi_mode = 0,
+      .spi_mode = 2,  // ST7789 requires SPI mode 2 (CPOL=1, CPHA=0)
       .trans_queue_depth = 10,
   };
   ESP_GOTO_ON_ERROR(
@@ -545,38 +571,38 @@ esp_err_t bsp_display_new(const bsp_display_config_t* config,
                                &io_config, ret_io),
       err, TAG, "New panel IO failed");
 
-  ESP_LOGD(TAG, "Install LCD driver");
-  const ili9341_vendor_config_t vendor_config = {
-      .init_cmds = &vendor_specific_init[0],
-      .init_cmds_size =
-          sizeof(vendor_specific_init) / sizeof(ili9341_lcd_init_cmd_t),
-  };
+  ESP_LOGD(TAG, "Install ST7789 LCD driver");
 
   esp_lcd_panel_dev_config_t panel_config = {
-      .reset_gpio_num = BSP_LCD_RST,  // Shared with Touch reset
-      .flags.reset_active_high = 1,
-      .rgb_ele_order = BSP_LCD_COLOR_SPACE,
+      .reset_gpio_num = BSP_LCD_RST,
+      .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,  // ST7789 requires RGB order
       .bits_per_pixel = BSP_LCD_BITS_PER_PIXEL,
   };
 
-  if (ESP_OK == bsp_i2c_device_probe(ESP_LCD_TOUCH_IO_I2C_TT21100_ADDRESS)) {
-    ESP_GOTO_ON_ERROR(
-        esp_lcd_new_panel_st7789(
-            *ret_io, (const esp_lcd_panel_dev_config_t*)&panel_config,
-            ret_panel),
-        err, TAG, "New panel failed");
-  } else {
-    panel_config.vendor_config = (void*)&vendor_config;
-    ESP_GOTO_ON_ERROR(
-        esp_lcd_new_panel_ili9341(
-            *ret_io, (const esp_lcd_panel_dev_config_t*)&panel_config,
-            ret_panel),
-        err, TAG, "New panel failed");
-  }
+  /* Fixed ST7789 LCD driver */
+  ESP_GOTO_ON_ERROR(
+      esp_lcd_new_panel_st7789(
+          *ret_io, (const esp_lcd_panel_dev_config_t*)&panel_config, ret_panel),
+      err, TAG, "New ST7789 panel failed");
 
+  /* IMPORTANT: Reset LCD first with CS HIGH, then pull CS LOW
+   * ST7789 datasheet requires CS to be HIGH during reset sequence */
   esp_lcd_panel_reset(*ret_panel);
+
+  /* After reset completes, pull CS LOW to select LCD on SPI bus
+   * Note: CS is controlled by PCA9557 IO expander
+   * Keep CS LOW permanently since this SPI bus is dedicated to LCD */
+  ESP_GOTO_ON_ERROR(bsp_io_expander_set_lcd_cs(0), err, TAG, "Failed to enable LCD CS");
+  ESP_LOGI(TAG, "LCD CS enabled (pulled LOW after reset)");
+
+  /* Now send initialization commands to LCD */
   esp_lcd_panel_init(*ret_panel);
-  esp_lcd_panel_mirror(*ret_panel, true, true);
+  /* ST7789 requires color inversion for correct display */
+  esp_lcd_panel_invert_color(*ret_panel, true);
+  /* Configure for 320x240 landscape display with swap_xy and mirror */
+  esp_lcd_panel_swap_xy(*ret_panel, true);
+  esp_lcd_panel_mirror(*ret_panel, true, false);
+
   return ret;
 
 err:
@@ -590,16 +616,57 @@ err:
   return ret;
 }
 
+/******************************************************************************
+ * LCD Helper Functions
+ *****************************************************************************/
+
+/**
+ * @brief Fill entire LCD screen with a solid color
+ *
+ * @param color RGB565 color value
+ *
+ * @note This function must be called after bsp_display_new() and before
+ *       esp_lcd_panel_disp_on_off() to ensure the display has valid data
+ *       in its frame buffer before turning on.
+ */
+static void lcd_set_color(uint16_t color) {
+  uint16_t *buffer = (uint16_t *)heap_caps_malloc(BSP_LCD_H_RES * sizeof(uint16_t),
+                                                   MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
+  if (NULL == buffer) {
+    ESP_LOGE(TAG, "Memory for bitmap is not enough");
+    return;
+  }
+
+  // Fill buffer with color
+  for (size_t i = 0; i < BSP_LCD_H_RES; i++) {
+    buffer[i] = color;
+  }
+
+  // Draw line by line to fill entire screen
+  for (int y = 0; y < BSP_LCD_V_RES; y++) {
+    esp_lcd_panel_draw_bitmap(panel_handle, 0, y, BSP_LCD_H_RES, y + 1, buffer);
+  }
+
+  free(buffer);
+  ESP_LOGI(TAG, "LCD filled with color 0x%04X", color);
+}
+
 #if (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
 static lv_display_t* bsp_display_lcd_init(const bsp_display_cfg_t* cfg) {
   assert(cfg != NULL);
   esp_lcd_panel_io_handle_t io_handle = NULL;
-  const bsp_display_config_t bsp_disp_cfg = {
-      .max_transfer_sz =
-          (BSP_LCD_H_RES * CONFIG_BSP_LCD_DRAW_BUF_HEIGHT) * sizeof(uint16_t),
+
+  /* Initialize LCD panel using standard BSP API */
+  const bsp_display_config_t disp_config = {
+      .max_transfer_sz = BSP_LCD_H_RES * BSP_LCD_V_RES * sizeof(uint16_t)
   };
   BSP_ERROR_CHECK_RETURN_NULL(
-      bsp_display_new(&bsp_disp_cfg, &panel_handle, &io_handle));
+      bsp_display_new(&disp_config, &panel_handle, &io_handle));
+
+  /* Fill screen with black before turning on display
+   * ST7789 requires valid data in frame buffer before disp_on
+   * Using black (0x0000) to avoid flash during boot */
+  lcd_set_color(0x0000);
 
   esp_lcd_panel_disp_on_off(panel_handle, true);
 
@@ -613,13 +680,13 @@ static lv_display_t* bsp_display_lcd_init(const bsp_display_cfg_t* cfg) {
       .hres = BSP_LCD_H_RES,
       .vres = BSP_LCD_V_RES,
       .monochrome = false,
-      /* Rotation values must be same as used in esp_lcd for initial settings of
-         the screen */
+      /* Rotation values must be same as used in esp_lcd for initial settings
+         (swap_xy=true, mirror_x=true, mirror_y=false) */
       .rotation =
           {
-              .swap_xy = false,
+              .swap_xy = true,
               .mirror_x = true,
-              .mirror_y = true,
+              .mirror_y = false,
           },
       .flags = {
           .buff_dma = cfg->flags.buff_dma,
@@ -662,8 +729,11 @@ esp_err_t bsp_touch_new(const bsp_touch_config_t* config,
 
   /* Initialize touch */
   esp_lcd_touch_config_t tp_cfg = {
-      .x_max = BSP_LCD_H_RES,
-      .y_max = BSP_LCD_V_RES,
+      /* IMPORTANT: x_max/y_max are BEFORE swap_xy transformation
+       * Physical touch panel: 240(x) x 320(y)
+       * After swap_xy: 320(x) x 240(y) -> matches LCD */
+      .x_max = BSP_LCD_V_RES,  // 240 (before swap)
+      .y_max = BSP_LCD_H_RES,  // 320 (before swap)
       .rst_gpio_num = GPIO_NUM_NC,  // Shared with LCD reset
       .int_gpio_num = BSP_LCD_TOUCH_INT,
       .levels =
@@ -673,48 +743,31 @@ esp_err_t bsp_touch_new(const bsp_touch_config_t* config,
           },
       .flags =
           {
-              .swap_xy = 0,
-              .mirror_x = 0,
+              /* Touch coordinates must match LCD rotation/mirror settings
+               * LCD: swap_xy=true, mirror_x=true, mirror_y=false */
+              .swap_xy = 1,
+              .mirror_x = 1,
               .mirror_y = 0,
           },
   };
   esp_lcd_panel_io_handle_t tp_io_handle = NULL;
-  esp_lcd_panel_io_i2c_config_t tp_io_config;
 
-  if (ESP_OK == bsp_i2c_device_probe(ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS)) {
-    esp_lcd_panel_io_i2c_config_t config = ESP_LCD_TOUCH_IO_I2C_GT911_CONFIG();
-    memcpy(&tp_io_config, &config, sizeof(config));
-  } else if (ESP_OK ==
-             bsp_i2c_device_probe(ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS_BACKUP)) {
-    esp_lcd_panel_io_i2c_config_t config = ESP_LCD_TOUCH_IO_I2C_GT911_CONFIG();
-    config.dev_addr = ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS_BACKUP;
-    memcpy(&tp_io_config, &config, sizeof(config));
-  } else if (ESP_OK ==
-             bsp_i2c_device_probe(ESP_LCD_TOUCH_IO_I2C_TT21100_ADDRESS)) {
-    esp_lcd_panel_io_i2c_config_t config =
-        ESP_LCD_TOUCH_IO_I2C_TT21100_CONFIG();
-    memcpy(&tp_io_config, &config, sizeof(config));
-    tp_cfg.flags.mirror_x = 1;
-  } else {
-    ESP_LOGE(TAG, "Touch not found");
-    return ESP_ERR_NOT_FOUND;
-  }
+  /* Fixed FT5x06 touch controller */
+  ESP_LOGD(TAG, "Install FT5x06 touch driver");
+
+  esp_lcd_panel_io_i2c_config_t tp_io_config =
+      ESP_LCD_TOUCH_IO_I2C_FT5x06_CONFIG();
   tp_io_config.scl_speed_hz =
       CONFIG_BSP_I2C_CLK_SPEED_HZ;  // This parameter was introduced together
                                     // with I2C Driver-NG in IDF v5.2
 
   ESP_RETURN_ON_ERROR(
       esp_lcd_new_panel_io_i2c(i2c_handle, &tp_io_config, &tp_io_handle), TAG,
-      "");
-  if (ESP_LCD_TOUCH_IO_I2C_TT21100_ADDRESS == tp_io_config.dev_addr) {
-    ESP_RETURN_ON_ERROR(
-        esp_lcd_touch_new_i2c_tt21100(tp_io_handle, &tp_cfg, ret_touch), TAG,
-        "New tt21100 failed");
-  } else {
-    ESP_RETURN_ON_ERROR(
-        esp_lcd_touch_new_i2c_gt911(tp_io_handle, &tp_cfg, ret_touch), TAG,
-        "New gt911 failed");
-  }
+      "New FT5x06 panel IO failed");
+
+  ESP_RETURN_ON_ERROR(
+      esp_lcd_touch_new_i2c_ft5x06(tp_io_handle, &tp_cfg, ret_touch), TAG,
+      "New FT5x06 failed");
 
   return ESP_OK;
 }
@@ -789,7 +842,10 @@ esp_err_t bsp_display_exit_sleep(void) {
 }
 #endif  // (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
 
-static uint8_t bsp_get_main_button(button_driver_t* button_driver) {
+// NOTE: Button support disabled - requires update for button v3 API
+// TODO: Implement button support using button v3 API if needed
+/*
+static uint8_t bsp_get_main_button(void* button_driver) {
   assert(tp);
 #if (CONFIG_ESP_LCD_TOUCH_MAX_BUTTONS > 0)
   uint8_t home_btn_val = 0x00;
@@ -800,34 +856,259 @@ static uint8_t bsp_get_main_button(button_driver_t* button_driver) {
   return false;
 #endif
 }
+*/
 
 esp_err_t bsp_iot_button_create(button_handle_t btn_array[], int* btn_cnt,
                                 int btn_array_size) {
-  esp_err_t ret = ESP_OK;
-  const button_config_t btn_config = {0};
-  if ((btn_array_size < BSP_BUTTON_NUM) || (btn_array == NULL)) {
-    return ESP_ERR_INVALID_ARG;
-  }
-
+  ESP_LOGW(TAG, "Button support not implemented yet for button v3 API");
   if (btn_cnt) {
     *btn_cnt = 0;
   }
-  for (int i = 0; i < BSP_BUTTON_NUM; i++) {
-    if (bsp_button_config[i].type == BSP_BUTTON_TYPE_CUSTOM) {
-      if (tp == NULL) {
-        BSP_ERROR_CHECK_RETURN_ERR(bsp_touch_new(NULL, &tp));
-      }
-      ret |= iot_button_create(&btn_config, &bsp_button_config[i].cfg.custom,
-                               &btn_array[i]);
-    } else if (bsp_button_config[i].type == BSP_BUTTON_TYPE_GPIO) {
-      ret |= iot_button_new_gpio_device(
-          &btn_config, &bsp_button_config[i].cfg.gpio, &btn_array[i]);
-    } else {
-      ESP_LOGW(TAG, "Unsupported button type!");
-    }
-    if (btn_cnt) {
-      (*btn_cnt)++;
-    }
-  }
-  return ret;
+  return ESP_ERR_NOT_SUPPORTED;
 }
+
+/******************************************************************************
+ * PCA9557 IO Expander Implementation
+ *****************************************************************************/
+
+esp_err_t bsp_io_expander_init(void) {
+  if (pca9557_initialized) {
+    return ESP_OK;
+  }
+
+  /* Get I2C bus handle (shared with other I2C devices) */
+  i2c_master_bus_handle_t bus_handle = bsp_i2c_get_handle();
+  if (bus_handle == NULL) {
+    ESP_LOGE(TAG, "Failed to get I2C bus handle");
+    return ESP_FAIL;
+  }
+
+  /* Create PCA9557 device configuration */
+  i2c_device_config_t *dev_cfg = PCA9557_I2C_CreateDeviceConfig(BSP_PCA9557_I2C_ADDR);
+  if (dev_cfg == NULL) {
+    ESP_LOGE(TAG, "PCA9557 CreateDeviceConfig failed");
+    return ESP_FAIL;
+  }
+
+  /* Add PCA9557 device to I2C bus */
+  pca9557_handle = PCA9557_I2C_MasterBusAddDevice(bus_handle, dev_cfg);
+  if (pca9557_handle == NULL) {
+    ESP_LOGE(TAG, "PCA9557 MasterBusAddDevice failed");
+    return ESP_FAIL;
+  }
+
+  /* Initialize PCA9557 - set output values BEFORE configuring as outputs
+   * This is critical: set OUTPUT_PORT register first, then set CONFIGURATION_PORT
+   * This ensures correct values are latched when pins switch from input to output mode */
+
+  /* IMPORTANT: Use library init to set up device handle properly */
+  PCA9557_Init(pca9557_handle);
+
+  /* Step 1: Write OUTPUT_PORT (0x01) with desired initial values (0x05 = 0b00000101)
+   *         bit0 (LCD_CS)    = 1 (HIGH - inactive)
+   *         bit1 (PA_EN)     = 0 (LOW - disabled)
+   *         bit2 (DVP_PWDN)  = 1 (HIGH - camera powered down) */
+  PCA9557_WriteReg(pca9557_handle, PCA9557_REG_OUTPUT, 0x05);
+  ESP_LOGI(TAG, "PCA9557 OUTPUT_PORT set to 0x05 (LCD_CS=1, PA_EN=0, DVP_PWDN=1)");
+
+  /* Step 2: Write CONFIGURATION_PORT (0x03) to set pins as outputs (0xf8 = 0b11111000)
+   *         bit0-2 = 0 (output), bit3-7 = 1 (input - default) */
+  PCA9557_WriteReg(pca9557_handle, PCA9557_REG_CONFIG, 0xf8);
+  ESP_LOGI(TAG, "PCA9557 CONFIGURATION_PORT set to 0xf8 (IO0-2 as outputs)");
+
+  pca9557_initialized = true;
+  ESP_LOGI(TAG, "PCA9557 IO Expander initialized successfully");
+  return ESP_OK;
+}
+
+esp_err_t bsp_io_expander_set_lcd_cs(uint8_t level) {
+  if (!pca9557_initialized) {
+    ESP_LOGE(TAG, "PCA9557 not initialized");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  /* CRITICAL FIX: PCA9557_WritePin() expects bit mask (0x01, 0x02, 0x04), not bit number (0, 1, 2)
+   * Convert bit number to bit mask using (1 << bit_number) */
+  PCA9557_WritePin(pca9557_handle, (1 << BSP_PCA9557_LCD_CS_BIT),
+                   level ? PCA9557_GPIO_VALUE_HIGH : PCA9557_GPIO_VALUE_LOW);
+  return ESP_OK;
+}
+
+esp_err_t bsp_io_expander_set_pa_en(uint8_t level) {
+  if (!pca9557_initialized) {
+    ESP_LOGE(TAG, "PCA9557 not initialized");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  /* Convert bit number to bit mask */
+  PCA9557_WritePin(pca9557_handle, (1 << BSP_PCA9557_PA_EN_BIT),
+                   level ? PCA9557_GPIO_VALUE_HIGH : PCA9557_GPIO_VALUE_LOW);
+  return ESP_OK;
+}
+
+esp_err_t bsp_io_expander_set_dvp_pwdn(uint8_t level) {
+  if (!pca9557_initialized) {
+    ESP_LOGE(TAG, "PCA9557 not initialized");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  /* Convert bit number to bit mask */
+  PCA9557_WritePin(pca9557_handle, (1 << BSP_PCA9557_DVP_PWDN_BIT),
+                   level ? PCA9557_GPIO_VALUE_HIGH : PCA9557_GPIO_VALUE_LOW);
+  return ESP_OK;
+}
+
+/******************************************************************************
+ * QMI8658 IMU Sensor Implementation
+ *****************************************************************************/
+
+esp_err_t bsp_imu_init(void) {
+  if (qmi8658_initialized) {
+    return ESP_OK;
+  }
+
+  esp_err_t ret;
+  i2c_master_bus_handle_t i2c_bus_handle = bsp_i2c_get_handle();
+  if (i2c_bus_handle == NULL) {
+    ESP_LOGE(TAG, "I2C bus not initialized");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  /* Initialize QMI8658 device using waveshare component API */
+  memset(&qmi8658_dev, 0, sizeof(qmi8658_dev));
+  ret = qmi8658_init(&qmi8658_dev, i2c_bus_handle, BSP_QMI8658_I2C_ADDR);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "QMI8658 init failed: %s", esp_err_to_name(ret));
+    return ret;
+  }
+
+  /* Configure accelerometer: ±2g range, 250Hz ODR */
+  ret = qmi8658_set_accel_range(&qmi8658_dev, QMI8658_ACCEL_RANGE_2G);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "QMI8658 set_accel_range failed: %s", esp_err_to_name(ret));
+    return ret;
+  }
+
+  ret = qmi8658_set_accel_odr(&qmi8658_dev, QMI8658_ACCEL_ODR_250HZ);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "QMI8658 set_accel_odr failed: %s", esp_err_to_name(ret));
+    return ret;
+  }
+
+  /* Configure gyroscope: ±512°/s range, 250Hz ODR */
+  ret = qmi8658_set_gyro_range(&qmi8658_dev, QMI8658_GYRO_RANGE_512DPS);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "QMI8658 set_gyro_range failed: %s", esp_err_to_name(ret));
+    return ret;
+  }
+
+  ret = qmi8658_set_gyro_odr(&qmi8658_dev, QMI8658_GYRO_ODR_250HZ);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "QMI8658 set_gyro_odr failed: %s", esp_err_to_name(ret));
+    return ret;
+  }
+
+  /* Enable accelerometer and gyroscope */
+  ret = qmi8658_enable_sensors(&qmi8658_dev, QMI8658_ENABLE_ACCEL | QMI8658_ENABLE_GYRO);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "QMI8658 enable_sensors failed: %s", esp_err_to_name(ret));
+    return ret;
+  }
+
+  qmi8658_initialized = true;
+  ESP_LOGI(TAG, "QMI8658 IMU Sensor initialized successfully");
+  return ESP_OK;
+}
+
+esp_err_t bsp_imu_read(bsp_imu_data_t* data) {
+  if (!qmi8658_initialized) {
+    ESP_LOGE(TAG, "QMI8658 not initialized");
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  if (data == NULL) {
+    ESP_LOGE(TAG, "Invalid data pointer");
+    return ESP_ERR_INVALID_ARG;
+  }
+
+  /* Read accelerometer data using waveshare component API */
+  esp_err_t ret = qmi8658_read_accel(&qmi8658_dev, &data->acc_x, &data->acc_y, &data->acc_z);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "QMI8658 read_accel failed: %s", esp_err_to_name(ret));
+    return ret;
+  }
+
+  /* Read gyroscope data using waveshare component API */
+  ret = qmi8658_read_gyro(&qmi8658_dev, &data->gyro_x, &data->gyro_y, &data->gyro_z);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "QMI8658 read_gyro failed: %s", esp_err_to_name(ret));
+    return ret;
+  }
+
+  return ESP_OK;
+}
+
+/******************************************************************************
+ * Camera Implementation
+ *****************************************************************************/
+
+#ifdef CONFIG_BSP_CAMERA_SUPPORT
+esp_err_t bsp_camera_init(void) {
+  /* Initialize I2C if not already done */
+  BSP_ERROR_CHECK_RETURN_ERR(bsp_i2c_init());
+
+  /* Initialize IO Expander for camera power control */
+  BSP_ERROR_CHECK_RETURN_ERR(bsp_io_expander_init());
+
+  /* Enable camera power by pulling DVP_PWDN LOW */
+  BSP_ERROR_CHECK_RETURN_ERR(bsp_io_expander_set_dvp_pwdn(0));
+
+  /* Wait for camera to stabilize after power-on */
+  vTaskDelay(pdMS_TO_TICKS(10));
+
+  /* Configure camera using esp32-camera component */
+  camera_config_t camera_config = {
+      .pin_pwdn = GPIO_NUM_NC,       // Power controlled by PCA9557
+      .pin_reset = GPIO_NUM_NC,      // No dedicated reset pin
+      .pin_xclk = BSP_CAMERA_XCLK,
+      .pin_sccb_sda = GPIO_NUM_NC,   // -1: Reuse BSP I2C bus (don't create new)
+      .pin_sccb_scl = GPIO_NUM_NC,   // -1: Reuse BSP I2C bus (don't create new)
+      .pin_d7 = BSP_CAMERA_D7,
+      .pin_d6 = BSP_CAMERA_D6,
+      .pin_d5 = BSP_CAMERA_D5,
+      .pin_d4 = BSP_CAMERA_D4,
+      .pin_d3 = BSP_CAMERA_D3,
+      .pin_d2 = BSP_CAMERA_D2,
+      .pin_d1 = BSP_CAMERA_D1,
+      .pin_d0 = BSP_CAMERA_D0,
+      .pin_vsync = BSP_CAMERA_VSYNC,
+      .pin_href = BSP_CAMERA_HREF,
+      .pin_pclk = BSP_CAMERA_PCLK,
+
+      .sccb_i2c_port = BSP_I2C_NUM,       // Use BSP's shared I2C bus
+
+      .xclk_freq_hz = 20000000,           // 20MHz XCLK
+      .ledc_timer = LEDC_TIMER_0,
+      .ledc_channel = LEDC_CHANNEL_0,
+
+      .pixel_format = PIXFORMAT_RGB565,   // RGB565 for LCD display
+      .frame_size = FRAMESIZE_QVGA,       // 320x240 resolution
+      .jpeg_quality = 12,                 // JPEG quality (0-63, lower is higher quality)
+      .fb_count = 2,                      // Double buffering
+      .fb_location = CAMERA_FB_IN_PSRAM,  // Use PSRAM for frame buffers
+      .grab_mode = CAMERA_GRAB_WHEN_EMPTY // Grab frames when buffer is empty
+  };
+
+  /* Initialize camera using esp32-camera component */
+  esp_err_t ret = esp_camera_init(&camera_config);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "Camera init failed: %s", esp_err_to_name(ret));
+    /* Disable camera power on failure */
+    bsp_io_expander_set_dvp_pwdn(1);
+    return ret;
+  }
+
+  ESP_LOGI(TAG, "Camera initialized successfully");
+  return ESP_OK;
+}
+#endif // CONFIG_BSP_CAMERA_SUPPORT

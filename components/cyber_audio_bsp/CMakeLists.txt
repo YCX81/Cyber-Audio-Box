@@ -7,7 +7,7 @@ else()
 endif()
 
 idf_component_register(
-    SRCS "cyber_audio_box.c" "cyber_audio_box_idf5.c"
+    SRCS "cyber_audio_box_bsp.c" "cyber_audio_box_bsp_idf5.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "priv_include"
     REQUIRES ${REQ} fatfs
