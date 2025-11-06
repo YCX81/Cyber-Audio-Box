@@ -33,3 +33,6 @@ sdkconfig.*.old
 
 # 日志文件
 *.log
+
+#参考代码
+/esp-who

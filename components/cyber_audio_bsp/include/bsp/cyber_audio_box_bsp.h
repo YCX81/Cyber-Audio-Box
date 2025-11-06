@@ -26,7 +26,7 @@
 #include "sdkconfig.h"
 
 #if (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
-#include "esp_lvgl_port.h"
+#include "esp_lv_adapter.h"
 #include "lvgl.h"
 #endif  // BSP_CONFIG_NO_GRAPHIC_LIB == 0
 
@@ -600,13 +600,13 @@ esp_err_t bsp_sdcard_sdspi_mount(bsp_sdcard_cfg_t* cfg);
 
 /**
  * @brief BSP display configuration structure
+ * @note Simplified for esp_lvgl_adapter - most config is in adapter defaults
  */
 typedef struct {
-  lvgl_port_cfg_t lvgl_port_cfg; /*!< LVGL port configuration */
-  uint32_t buffer_size; /*!< Size of the buffer for the screen in pixels */
-  bool double_buffer;   /*!< True, if should be allocated two buffers */
+  uint32_t buffer_height; /*!< Height of buffer in lines (0 = use full screen height) */
+  bool double_buffer;     /*!< True, if should be allocated two buffers */
   struct {
-    unsigned int buff_dma : 1; /*!< Allocated LVGL buffer will be DMA capable */
+    unsigned int buff_dma : 1;    /*!< Allocated LVGL buffer will be DMA capable */
     unsigned int buff_spiram : 1; /*!< Allocated LVGL buffer will be in PSRAM */
   } flags;
 } bsp_display_cfg_t;
@@ -643,6 +643,15 @@ lv_display_t* bsp_display_start_with_config(const bsp_display_cfg_t* cfg);
  * @return Pointer to LVGL input device or NULL when not initialized
  */
 lv_indev_t* bsp_display_get_input_dev(void);
+
+/**
+ * @brief Get pointer to LCD panel handle
+ *
+ * @note For direct LCD operations like esp_lcd_panel_draw_bitmap()
+ *
+ * @return Pointer to LCD panel handle or NULL when not initialized
+ */
+esp_lcd_panel_handle_t bsp_display_get_panel(void);
 
 /**
  * @brief Take LVGL mutex
@@ -682,14 +691,29 @@ esp_err_t bsp_display_enter_sleep(void);
 esp_err_t bsp_display_exit_sleep(void);
 
 /**
- * @brief Rotate screen
+ * @brief Rotate screen (DEPRECATED for SPI interface)
  *
  * Display must be already initialized by calling bsp_display_start()
+ *
+ * WARNING: This function does not work correctly for SPI interface.
+ * SPI requires LCD driver-level rotation configuration.
  *
  * @param[in] disp Pointer to LVGL display
  * @param[in] rotation Angle of the display rotation
  */
 void bsp_display_rotate(lv_display_t* disp, lv_disp_rotation_t rotation);
+
+/**
+ * @brief Reinitialize LCD with new rotation configuration
+ *
+ * WARNING: Not fully implemented. Requires complex display reinitialization.
+ *
+ * @param[in] rotation LVGL rotation angle (0/90/180/270)
+ * @return
+ *      - ESP_OK: Success
+ *      - ESP_ERR_NOT_SUPPORTED: Not yet implemented
+ */
+esp_err_t bsp_display_reinit_with_rotation(lv_disp_rotation_t rotation);
 #endif  // BSP_CONFIG_NO_GRAPHIC_LIB == 0
 
 /** @} */  // end of display

@@ -22,10 +22,12 @@ CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 # CPU Frequency
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 
-# Cache Configuration
+# Cache Configuration (ESP LVGL Adapter Official Recommendations)
 CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
 CONFIG_ESP32S3_DATA_CACHE_64KB=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+# PSRAM XIP optimization for better performance
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 
 # Bluetooth (for future expansion)
 CONFIG_BT_ENABLED=y
@@ -47,17 +49,24 @@ CONFIG_SPIFFS_OBJ_NAME_LEN=128
 # LVGL Configuration
 CONFIG_LV_COLOR_16_SWAP=y
 CONFIG_LV_MEM_CUSTOM=y
+# Double buffering for smooth camera display (fixes tearing)
+CONFIG_BSP_LCD_DRAW_BUF_DOUBLE=y
 CONFIG_LV_FONT_MONTSERRAT_20=y
 CONFIG_LV_FONT_MONTSERRAT_24=y
 CONFIG_LV_FONT_FMT_TXT_LARGE=y
 CONFIG_LV_USE_PNG=y
 CONFIG_LV_USE_GIF=y
+# Multi-core optimization: use 2 draw threads for parallel rendering (ESP32-S3 dual-core)
+CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=2
 
 # LCD Touch
 CONFIG_ESP_LCD_TOUCH_MAX_BUTTONS=1
 
 # Network
 CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=4
+
+# Compiler Optimization (ESP LVGL Adapter Official Recommendation)
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
 
 # Logging
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y

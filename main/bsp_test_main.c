@@ -33,19 +33,12 @@ EventGroupHandle_t test_event_group;
 // Display handle for rotation testing
 static lv_display_t* g_disp = NULL;
 
-// Camera test globals
-static bool camera_preview_running = false;
-static TaskHandle_t camera_preview_task_handle = NULL;
-static lv_obj_t* camera_img = NULL;
-
-// Camera image descriptor (zero-copy display, adapted for LVGL v9)
-static lv_img_dsc_t camera_img_dsc = {
-  .header.cf = LV_COLOR_FORMAT_RGB565,
-  .header.w = 320,
-  .header.h = 240,
-  .data_size = 320 * 240 * 2,
-  .data = NULL,
-};
+// Camera test globals - Producer-Consumer architecture (following ESP-WHO pattern)
+static QueueHandle_t frame_queue = NULL;
+static TaskHandle_t producer_task_handle = NULL;
+static TaskHandle_t consumer_task_handle = NULL;
+static volatile bool camera_preview_running = false;  // volatile for multi-task visibility
+static lv_obj_t* camera_canvas = NULL;  // LVGL canvas widget
 
 // Microphone test globals
 static int16_t* mic_record_buffer = NULL;
@@ -343,7 +336,8 @@ static esp_err_t test_camera_init(void) {
   sensor_t* sensor = esp_camera_sensor_get();
   if (sensor != NULL) {
     // Configure camera settings for optimal preview
-    sensor->set_framesize(sensor, FRAMESIZE_QVGA);  // 320x240
+    // Note: BSP already initializes with QVGA, this ensures consistency
+    sensor->set_framesize(sensor, FRAMESIZE_QVGA);  // 320x240 (DMA buffer sized accordingly)
     sensor->set_pixformat(sensor, PIXFORMAT_RGB565);
     sensor->set_vflip(sensor, 0);
 
@@ -378,16 +372,18 @@ static esp_err_t test_camera_init(void) {
 }
 
 /**
- * @brief Camera preview task - zero-copy direct display (14-handheld pattern)
+ * @brief Camera Producer Task (runs on Core 1)
  *
- * Directly assigns camera frame buffer to lv_img without copying or conversion.
- * LVGL's swap_bytes handles endianness automatically for LV_IMG_CF_TRUE_COLOR.
+ * Responsibilities:
+ * 1. Capture camera frames via esp_camera_fb_get()
+ * 2. Send frame pointer to queue
+ * 3. If queue is full, drop frame to prevent blocking
  */
-static void camera_preview_task(void* pvParameters) {
-  ESP_LOGI(TAG, "[CAMERA] Preview task started");
+static void camera_producer_task(void* pvParameters) {
+  ESP_LOGI(TAG, "[CAMERA] Producer task started on Core %d", xPortGetCoreID());
 
   while (camera_preview_running) {
-    // Capture camera frame (320x240 RGB565)
+    // 1. Capture camera frame
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) {
       ESP_LOGW(TAG, "[CAMERA] Frame buffer capture failed");
@@ -395,30 +391,89 @@ static void camera_preview_task(void* pvParameters) {
       continue;
     }
 
-    // Zero-copy: directly assign camera buffer to image descriptor
-    camera_img_dsc.data = fb->buf;
-
-    // Update LVGL image widget
-    if (camera_img != NULL) {
-      bsp_display_lock(0);
-      lv_img_set_src(camera_img, &camera_img_dsc);
-      bsp_display_unlock();
+    // 2. Send frame pointer to queue with 200ms timeout
+    // If queue is full after 200ms, consumer is stuck - drop this frame
+    if (xQueueSend(frame_queue, &fb, pdMS_TO_TICKS(200)) != pdTRUE) {
+      ESP_LOGW(TAG, "[CAMERA] Queue is full. Dropping frame.");
+      // Must return frame buffer here to prevent memory leak
+      esp_camera_fb_return(fb);
     }
-
-    // Return frame buffer to driver
-    esp_camera_fb_return(fb);
-
-    // Limit frame rate to ~30 FPS
-    vTaskDelay(pdMS_TO_TICKS(33));
   }
 
-  ESP_LOGI(TAG, "[CAMERA] Preview task stopped");
-  camera_preview_task_handle = NULL;
+  ESP_LOGI(TAG, "[CAMERA] Producer task stopping.");
+  producer_task_handle = NULL;
   vTaskDelete(NULL);
 }
 
 /**
- * @brief Start camera preview
+ * @brief Display Consumer Task (runs on Core 0, same as LVGL)
+ *
+ * Responsibilities:
+ * 1. Receive frame pointers from queue
+ * 2. Acquire LVGL lock
+ * 3. Swap RGB565 bytes for ESP32-S3 (fix color issue)
+ * 4. Set frame buffer as canvas buffer
+ * 5. Release LVGL lock
+ * 6. Return previous frame buffer
+ */
+static void display_consumer_task(void* pvParameters) {
+  ESP_LOGI(TAG, "[CAMERA] Consumer task started on Core %d", xPortGetCoreID());
+
+  camera_fb_t* new_fb = NULL;
+  camera_fb_t* previous_fb = NULL;  // Hold previous frame for lifecycle management
+
+  while (camera_preview_running) {
+    // 1. Wait for frame pointer from queue
+    if (xQueueReceive(frame_queue, &new_fb, portMAX_DELAY) == pdTRUE) {
+      // Check for NULL end signal
+      if (new_fb == NULL) {
+        break;  // Exit signal received
+      }
+
+      // 2. Try to acquire LVGL lock
+      if (bsp_display_lock(100)) {
+        // 3. Return previous frame buffer before displaying new one
+        if (previous_fb) {
+          esp_camera_fb_return(previous_fb);
+        }
+
+        // 4. CRITICAL FIX: RGB565 byte swap for ESP32-S3
+        // ESP32-S3 requires swapping high and low bytes for correct colors
+        uint16_t* pixels = (uint16_t*)new_fb->buf;
+        size_t pixel_count = new_fb->len / 2;
+        for (size_t i = 0; i < pixel_count; i++) {
+          uint16_t pixel = pixels[i];
+          pixels[i] = (pixel >> 8) | (pixel << 8);
+        }
+
+        // 5. Set new frame as canvas buffer
+        lv_canvas_set_buffer(camera_canvas, new_fb->buf, new_fb->width,
+                            new_fb->height, LV_COLOR_FORMAT_RGB565);
+
+        bsp_display_unlock();
+
+        // 6. Save current frame as "previous" for next cycle
+        previous_fb = new_fb;
+
+      } else {
+        // Failed to acquire lock - LVGL is busy, drop this frame
+        ESP_LOGW(TAG, "[CAMERA] Failed to acquire LVGL lock. Dropping frame.");
+        esp_camera_fb_return(new_fb);
+      }
+    }
+  }
+
+  // Cleanup: Return last frame buffer
+  ESP_LOGI(TAG, "[CAMERA] Consumer task stopping.");
+  if (previous_fb) {
+    esp_camera_fb_return(previous_fb);
+  }
+  consumer_task_handle = NULL;
+  vTaskDelete(NULL);
+}
+
+/**
+ * @brief Start camera preview (Producer-Consumer architecture)
  */
 static esp_err_t camera_start_preview(void) {
   if (camera_preview_running) {
@@ -426,27 +481,75 @@ static esp_err_t camera_start_preview(void) {
     return ESP_OK;
   }
 
-  camera_preview_running = true;
-  xTaskCreatePinnedToCore(camera_preview_task, "camera_preview", 8192, NULL, 5,
-                          &camera_preview_task_handle, 1);
+  if (camera_canvas == NULL) {
+    ESP_LOGE(TAG, "[CAMERA] Canvas widget not created. Cannot start preview.");
+    return ESP_FAIL;
+  }
 
-  ESP_LOGI(TAG, "[CAMERA] Preview started");
+  // 1. Create queue with size=1 (only keep latest frame)
+  frame_queue = xQueueCreate(1, sizeof(camera_fb_t*));
+  if (frame_queue == NULL) {
+    ESP_LOGE(TAG, "[CAMERA] Failed to create frame queue");
+    return ESP_ERR_NO_MEM;
+  }
+
+  camera_preview_running = true;
+
+  // 2. Create and start producer task on Core 1
+  xTaskCreatePinnedToCore(camera_producer_task, "CamProducer", 4096, NULL, 5,
+                          &producer_task_handle, 1);
+
+  // 3. Create and start consumer task on Core 0 (same as LVGL)
+  xTaskCreatePinnedToCore(display_consumer_task, "LvglConsumer", 4096, NULL, 5,
+                          &consumer_task_handle, 0);
+
+  // 4. Show canvas widget
+  if (bsp_display_lock(100)) {
+    lv_obj_clear_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
+    bsp_display_unlock();
+  }
+
+  ESP_LOGI(TAG, "[CAMERA] Preview started (Producer-Consumer architecture)");
   return ESP_OK;
 }
 
 /**
- * @brief Stop camera preview
+ * @brief Stop camera preview (Producer-Consumer architecture)
  */
 static esp_err_t camera_stop_preview(void) {
   if (!camera_preview_running) {
     return ESP_OK;
   }
 
+  // 1. Set flag to stop task loops
   camera_preview_running = false;
 
-  // Wait for task to finish
-  while (camera_preview_task_handle != NULL) {
+  // 2. Wait for producer task to exit
+  while (producer_task_handle != NULL) {
     vTaskDelay(pdMS_TO_TICKS(10));
+  }
+
+  // 3. Send NULL as end signal to wake up consumer task
+  if (frame_queue != NULL) {
+    camera_fb_t* end_signal = NULL;
+    xQueueSend(frame_queue, &end_signal, 0);
+  }
+
+  // 4. Wait for consumer task to exit
+  while (consumer_task_handle != NULL) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+
+  // 5. Delete queue
+  if (frame_queue != NULL) {
+    vQueueDelete(frame_queue);
+    frame_queue = NULL;
+  }
+
+  // 6. Hide canvas widget
+  if (bsp_display_lock(100)) {
+    lv_obj_add_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
+    bsp_display_unlock();
   }
 
   ESP_LOGI(TAG, "[CAMERA] Preview stopped");
@@ -615,14 +718,19 @@ static void rotation_button_cb(lv_event_t* e) {
         (lv_disp_rotation_t)(uintptr_t)lv_event_get_user_data(e);
 
     const char* rotation_names[] = {"0°", "90°", "180°", "270°"};
-    ESP_LOGI(TAG, "[ROTATION] Rotating display to %s",
-             rotation_names[rotation]);
+    ESP_LOGI(TAG, "[ROTATION] Attempting to rotate display to %s", rotation_names[rotation]);
 
-    bsp_display_lock(0);
-    bsp_display_rotate(g_disp, rotation);
-    bsp_display_unlock();
-
-    ESP_LOGI(TAG, "[ROTATION] Display rotated. Touch to test alignment.");
+    // Try to reinitialize LCD with new rotation
+    esp_err_t ret = bsp_display_reinit_with_rotation(rotation);
+    if (ret == ESP_ERR_NOT_SUPPORTED) {
+        ESP_LOGW(TAG, "[ROTATION] Runtime rotation not fully implemented");
+        ESP_LOGW(TAG, "[ROTATION] SPI interface requires complex display reinitialization");
+        ESP_LOGW(TAG, "[ROTATION] Current rotation remains at 0° (landscape 320x240)");
+    } else if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "[ROTATION] Failed to reinitialize display: %d", ret);
+    } else {
+        ESP_LOGI(TAG, "[ROTATION] Display rotated successfully");
+    }
   }
 }
 
@@ -657,19 +765,19 @@ static void camera_preview_btn_cb(lv_event_t* e) {
     if (camera_preview_running) {
       camera_stop_preview();
       lv_label_set_text(label, "Start Preview");
-      // Hide image when preview stops
-      if (camera_img) {
+      // Hide canvas when preview stops
+      if (camera_canvas) {
         bsp_display_lock(0);
-        lv_obj_add_flag(camera_img, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
         bsp_display_unlock();
       }
     } else {
       camera_start_preview();
       lv_label_set_text(label, "Stop Preview");
-      // Show image when preview starts
-      if (camera_img) {
+      // Show canvas when preview starts
+      if (camera_canvas) {
         bsp_display_lock(0);
-        lv_obj_clear_flag(camera_img, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
         bsp_display_unlock();
       }
     }
@@ -808,16 +916,14 @@ static void create_test_ui(void) {
 #ifdef CONFIG_BSP_CAMERA_SUPPORT
   lv_obj_set_style_bg_color(tab_camera, lv_color_hex(0x003a57), LV_PART_MAIN);
 
-  // Camera image widget (14-handheld zero-copy pattern)
-  // Full 320x240 display using direct buffer pointer
-  camera_img = lv_img_create(tab_camera);
+  // Create LVGL canvas widget for camera display (QVGA: 320x240)
+  // Canvas buffer will be set dynamically to camera frame buffer (esp-who pattern)
+  camera_canvas = lv_canvas_create(tab_camera);
+  lv_obj_set_size(camera_canvas, 320, 240);  // Set size for layout
+  lv_obj_align(camera_canvas, LV_ALIGN_TOP_MID, 0, 10);  // Position at top center
+  lv_obj_add_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);  // Initially hidden
 
-  if (camera_img != NULL) {
-    // Initially set to NULL (will be updated by camera_preview_task)
-    lv_img_set_src(camera_img, &camera_img_dsc);
-    lv_obj_align(camera_img, LV_ALIGN_TOP_MID, 0, 5);
-    lv_obj_add_flag(camera_img, LV_OBJ_FLAG_HIDDEN);  // Initially hidden
-  }
+  ESP_LOGI(TAG, "[CAMERA] LVGL canvas widget created (QVGA 320x240, direct buffer)");
 
   // Camera status label (shown when not previewing)
   lv_obj_t* camera_status = lv_label_create(tab_camera);
@@ -1008,7 +1114,7 @@ void app_main(void) {
 
   // Main loop - monitor memory usage
   while (1) {
-    display_memory_usage();
+    // display_memory_usage();  // TEMPORARILY DISABLED: Suspected cause of heap corruption
     vTaskDelay(pdMS_TO_TICKS(10000));  // Every 10 seconds
   }
 }

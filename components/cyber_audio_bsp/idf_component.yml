@@ -14,9 +14,9 @@ dependencies:
   # Touch screen support
   espressif/esp_lcd_touch_ft5x06: "^1"
 
-  # LVGL graphics library
-  espressif/esp_lvgl_port:
-    version: "^2"
+  # LVGL graphics library - using esp_lvgl_adapter (official adapter)
+  espressif/esp_lvgl_adapter:
+    version: "^0.1.0-beta.1"
     public: true
 
   # Audio codec support (ES8311 + ES7210)
@@ -26,7 +26,7 @@ dependencies:
 
   # Button support
   espressif/button:
-    version: "^3"
+    version: "^4"
     public: true
 
   # PCA9557 IO Expander (for LCD CS, PA EN, Camera control)
@@ -46,3 +46,5 @@ dependencies:
     public: true
     rules:
       - if: "idf_version >= 5.3"
+
+  
