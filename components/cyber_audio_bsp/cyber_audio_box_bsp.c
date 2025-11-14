@@ -8,7 +8,7 @@
 
 #include <string.h>
 
-#include "PCA9557.h"  // IO Expander (zqxy/pca9557 - compatible with I2C master API)
+#include "PCA9557.h" // IO Expander (zqxy/pca9557 - compatible with I2C master API)
 #include "bsp/display.h"
 #include "bsp/touch.h"
 #include "bsp_err_check.h"
@@ -28,9 +28,9 @@
 #include "esp_spiffs.h"
 #include "esp_vfs_fat.h"
 #include "iot_button.h"
-#include "qmi8658.h"  // IMU Sensor
+#include "qmi8658.h" // IMU Sensor
 
-static const char* TAG = "CYBER_AUDIO_BOX";
+static const char *TAG = "CYBER_AUDIO_BOX";
 
 /** @cond */
 _Static_assert(CONFIG_ESP_LCD_TOUCH_MAX_BUTTONS > 0,
@@ -38,28 +38,27 @@ _Static_assert(CONFIG_ESP_LCD_TOUCH_MAX_BUTTONS > 0,
 /** @endcond */
 
 #if (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
-static lv_display_t* disp;
-static lv_indev_t* disp_indev = NULL;
+static lv_display_t *disp;
+static lv_indev_t *disp_indev = NULL;
 static esp_lcd_panel_handle_t panel_handle = NULL;
 static esp_lcd_panel_io_handle_t panel_io_handle = NULL;
 
 // Display rotation configuration state
 typedef struct {
-    bool swap_xy;
-    bool mirror_x;
-    bool mirror_y;
+  bool swap_xy;
+  bool mirror_x;
+  bool mirror_y;
 } bsp_display_rotation_config_t;
 
 // Current rotation configuration (default: landscape 320x240)
 static bsp_display_rotation_config_t current_rotation = {
-    .swap_xy = true,   // Swap XY: 240x320 → 320x240
+    .swap_xy = true, // Swap XY: 240x320 → 320x240
     .mirror_x = true,
-    .mirror_y = false
-};
-#endif  // (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
+    .mirror_y = false};
+#endif // (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
 
-static esp_lcd_touch_handle_t tp;        // LCD touch handle
-static sdmmc_card_t* bsp_sdcard = NULL;  // Global uSD card handler
+static esp_lcd_touch_handle_t tp;       // LCD touch handle
+static sdmmc_card_t *bsp_sdcard = NULL; // Global uSD card handler
 static bool spi_sd_initialized = false;
 
 /**
@@ -217,9 +216,9 @@ esp_err_t bsp_spiffs_unmount(void) {
   return esp_vfs_spiffs_unregister(CONFIG_BSP_SPIFFS_PARTITION_LABEL);
 }
 
-sdmmc_card_t* bsp_sdcard_get_handle(void) { return bsp_sdcard; }
+sdmmc_card_t *bsp_sdcard_get_handle(void) { return bsp_sdcard; }
 
-void bsp_sdcard_get_sdmmc_host(const int slot, sdmmc_host_t* config) {
+void bsp_sdcard_get_sdmmc_host(const int slot, sdmmc_host_t *config) {
   assert(config);
 
   sdmmc_host_t host_config = SDMMC_HOST_DEFAULT();
@@ -227,7 +226,7 @@ void bsp_sdcard_get_sdmmc_host(const int slot, sdmmc_host_t* config) {
   memcpy(config, &host_config, sizeof(sdmmc_host_t));
 }
 
-void bsp_sdcard_get_sdspi_host(const int slot, sdmmc_host_t* config) {
+void bsp_sdcard_get_sdspi_host(const int slot, sdmmc_host_t *config) {
   assert(config);
 
   sdmmc_host_t host_config = SDSPI_HOST_DEFAULT();
@@ -236,7 +235,7 @@ void bsp_sdcard_get_sdspi_host(const int slot, sdmmc_host_t* config) {
   memcpy(config, &host_config, sizeof(sdmmc_host_t));
 }
 
-void bsp_sdcard_sdmmc_get_slot(const int slot, sdmmc_slot_config_t* config) {
+void bsp_sdcard_sdmmc_get_slot(const int slot, sdmmc_slot_config_t *config) {
   assert(config);
   memset(config, 0, sizeof(sdmmc_slot_config_t));
 
@@ -246,12 +245,12 @@ void bsp_sdcard_sdmmc_get_slot(const int slot, sdmmc_slot_config_t* config) {
   config->cmd = BSP_SD_CMD;
   config->clk = BSP_SD_CLK;
   config->d0 = BSP_SD_D0;
-  config->width = 1;  // 1-bit mode
+  config->width = 1; // 1-bit mode
   config->flags = SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
 }
 
 void bsp_sdcard_sdspi_get_slot(const spi_host_device_t spi_host,
-                               sdspi_device_config_t* config) {
+                               sdspi_device_config_t *config) {
   assert(config);
   memset(config, 0, sizeof(sdspi_device_config_t));
 
@@ -265,7 +264,7 @@ void bsp_sdcard_sdspi_get_slot(const spi_host_device_t spi_host,
 #endif
 }
 
-esp_err_t bsp_sdcard_sdmmc_mount(bsp_sdcard_cfg_t* cfg) {
+esp_err_t bsp_sdcard_sdmmc_mount(bsp_sdcard_cfg_t *cfg) {
   sdmmc_host_t sdhost = {0};
   sdmmc_slot_config_t sdslot = {0};
   const esp_vfs_fat_sdmmc_mount_config_t mount_config = {
@@ -303,7 +302,7 @@ esp_err_t bsp_sdcard_sdmmc_mount(bsp_sdcard_cfg_t* cfg) {
                                  cfg->mount, &bsp_sdcard);
 }
 
-esp_err_t bsp_sdcard_sdspi_mount(bsp_sdcard_cfg_t* cfg) {
+esp_err_t bsp_sdcard_sdspi_mount(bsp_sdcard_cfg_t *cfg) {
   sdmmc_host_t sdhost = {0};
   sdspi_device_config_t sdslot = {0};
   const esp_vfs_fat_sdmmc_mount_config_t mount_config = {
@@ -377,7 +376,7 @@ esp_err_t bsp_sdcard_unmount(void) {
 }
 
 esp_codec_dev_handle_t bsp_audio_codec_speaker_init(void) {
-  const audio_codec_data_if_t* i2s_data_if = bsp_audio_get_codec_itf();
+  const audio_codec_data_if_t *i2s_data_if = bsp_audio_get_codec_itf();
   if (i2s_data_if == NULL) {
     /* Initilize I2C */
     BSP_ERROR_CHECK_RETURN_ERR(bsp_i2c_init());
@@ -387,14 +386,14 @@ esp_codec_dev_handle_t bsp_audio_codec_speaker_init(void) {
   }
   assert(i2s_data_if);
 
-  const audio_codec_gpio_if_t* gpio_if = audio_codec_new_gpio();
+  const audio_codec_gpio_if_t *gpio_if = audio_codec_new_gpio();
 
   audio_codec_i2c_cfg_t i2c_cfg = {
       .port = BSP_I2C_NUM,
       .addr = ES8311_CODEC_DEFAULT_ADDR,
       .bus_handle = i2c_handle,
   };
-  const audio_codec_ctrl_if_t* i2c_ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
+  const audio_codec_ctrl_if_t *i2c_ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
   BSP_NULL_CHECK(i2c_ctrl_if, NULL);
 
   esp_codec_dev_hw_gain_t gain = {
@@ -415,7 +414,7 @@ esp_codec_dev_handle_t bsp_audio_codec_speaker_init(void) {
       .invert_sclk = false,
       .hw_gain = gain,
   };
-  const audio_codec_if_t* es8311_dev = es8311_codec_new(&es8311_cfg);
+  const audio_codec_if_t *es8311_dev = es8311_codec_new(&es8311_cfg);
   BSP_NULL_CHECK(es8311_dev, NULL);
 
   esp_codec_dev_cfg_t codec_dev_cfg = {
@@ -427,7 +426,7 @@ esp_codec_dev_handle_t bsp_audio_codec_speaker_init(void) {
 }
 
 esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void) {
-  const audio_codec_data_if_t* i2s_data_if = bsp_audio_get_codec_itf();
+  const audio_codec_data_if_t *i2s_data_if = bsp_audio_get_codec_itf();
   if (i2s_data_if == NULL) {
     /* Initilize I2C */
     BSP_ERROR_CHECK_RETURN_ERR(bsp_i2c_init());
@@ -439,10 +438,10 @@ esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void) {
 
   audio_codec_i2c_cfg_t i2c_cfg = {
       .port = BSP_I2C_NUM,
-      .addr = 0x82,  // Hardware-specific ES7210 address (ADDR pin tied high)
+      .addr = 0x82, // Hardware-specific ES7210 address (ADDR pin tied high)
       .bus_handle = i2c_handle,
   };
-  const audio_codec_ctrl_if_t* i2c_ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
+  const audio_codec_ctrl_if_t *i2c_ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
   BSP_NULL_CHECK(i2c_ctrl_if, NULL);
 
   es7210_codec_cfg_t es7210_cfg = {
@@ -450,7 +449,7 @@ esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void) {
       .mic_selected =
           ES7210_SEL_MIC1 | ES7210_SEL_MIC2 | ES7210_SEL_MIC3 | ES7210_SEL_MIC4,
   };
-  const audio_codec_if_t* es7210_dev = es7210_codec_new(&es7210_cfg);
+  const audio_codec_if_t *es7210_dev = es7210_codec_new(&es7210_cfg);
   // ES7210 microphone may not be populated on all boards - return NULL
   // gracefully
   if (es7210_dev == NULL) {
@@ -488,15 +487,15 @@ esp_err_t bsp_display_brightness_init(void) {
       .speed_mode = LEDC_LOW_SPEED_MODE,
       .channel = LCD_LEDC_CH,
       .intr_type = LEDC_INTR_DISABLE,
-      .timer_sel = 0,  // Use Timer 0 (standard configuration)
+      .timer_sel = 0, // Use Timer 0 (standard configuration)
       .duty = 0,
       .hpoint = 0,
-      .flags.output_invert = true  // Critical for correct backlight control
+      .flags.output_invert = true // Critical for correct backlight control
   };
   const ledc_timer_config_t LCD_backlight_timer = {
       .speed_mode = LEDC_LOW_SPEED_MODE,
       .duty_resolution = LEDC_TIMER_10_BIT,
-      .timer_num = 0,  // Use Timer 0 (standard configuration)
+      .timer_num = 0, // Use Timer 0 (standard configuration)
       .freq_hz = 5000,
       .clk_cfg = LEDC_AUTO_CLK};
 
@@ -518,9 +517,8 @@ esp_err_t bsp_display_brightness_set(int brightness_percent) {
   }
 
   ESP_LOGI(TAG, "Setting LCD backlight: %d%%", brightness_percent);
-  uint32_t duty_cycle =
-      (1023 * brightness_percent) /
-      100;  // LEDC resolution set to 10bits, thus: 100% = 1023
+  uint32_t duty_cycle = (1023 * brightness_percent) /
+                        100; // LEDC resolution set to 10bits, thus: 100% = 1023
   BSP_ERROR_CHECK_RETURN_ERR(
       ledc_set_duty(LEDC_LOW_SPEED_MODE, LCD_LEDC_CH, duty_cycle));
   BSP_ERROR_CHECK_RETURN_ERR(
@@ -547,11 +545,11 @@ static esp_err_t bsp_lcd_exit_sleep(void) {
   assert(panel_handle);
   return esp_lcd_panel_disp_on_off(panel_handle, true);
 }
-#endif  // (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
+#endif // (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
 
-esp_err_t bsp_display_new(const bsp_display_config_t* config,
-                          esp_lcd_panel_handle_t* ret_panel,
-                          esp_lcd_panel_io_handle_t* ret_io) {
+esp_err_t bsp_display_new(const bsp_display_config_t *config,
+                          esp_lcd_panel_handle_t *ret_panel,
+                          esp_lcd_panel_io_handle_t *ret_io) {
   esp_err_t ret = ESP_OK;
   assert(config != NULL && config->max_transfer_sz > 0);
 
@@ -584,7 +582,7 @@ esp_err_t bsp_display_new(const bsp_display_config_t* config,
       .pclk_hz = BSP_LCD_PIXEL_CLOCK_HZ,
       .lcd_cmd_bits = LCD_CMD_BITS,
       .lcd_param_bits = LCD_PARAM_BITS,
-      .spi_mode = 2,  // ST7789 requires SPI mode 2 (CPOL=1, CPHA=0)
+      .spi_mode = 2, // ST7789 requires SPI mode 2 (CPOL=1, CPHA=0)
       .trans_queue_depth = 10,
   };
   ESP_GOTO_ON_ERROR(
@@ -596,15 +594,17 @@ esp_err_t bsp_display_new(const bsp_display_config_t* config,
 
   esp_lcd_panel_dev_config_t panel_config = {
       .reset_gpio_num = BSP_LCD_RST,
-      .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,  // ST7789 requires RGB order
+      .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB, // ST7789 requires RGB order
+      .data_endian = LCD_RGB_DATA_ENDIAN_BIG,
       .bits_per_pixel = BSP_LCD_BITS_PER_PIXEL,
   };
 
   /* Fixed ST7789 LCD driver */
-  ESP_GOTO_ON_ERROR(
-      esp_lcd_new_panel_st7789(
-          *ret_io, (const esp_lcd_panel_dev_config_t*)&panel_config, ret_panel),
-      err, TAG, "New ST7789 panel failed");
+  ESP_GOTO_ON_ERROR(esp_lcd_new_panel_st7789(
+                        *ret_io,
+                        (const esp_lcd_panel_dev_config_t *)&panel_config,
+                        ret_panel),
+                    err, TAG, "New ST7789 panel failed");
 
   /* IMPORTANT: Reset LCD first with CS HIGH, then pull CS LOW
    * ST7789 datasheet requires CS to be HIGH during reset sequence */
@@ -619,15 +619,17 @@ esp_err_t bsp_display_new(const bsp_display_config_t* config,
 
   /* Now send initialization commands to LCD */
   esp_lcd_panel_init(*ret_panel);
-  /* ST7789 requires color inversion for correct display */
+  /* ST7789 requires color inversion for correct display*/
   esp_lcd_panel_invert_color(*ret_panel, true);
 
   /* Apply current rotation configuration (controlled by current_rotation) */
 #if (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
   ESP_LOGI(TAG, "Applying LCD rotation: swap_xy=%d, mirror_x=%d, mirror_y=%d",
-           current_rotation.swap_xy, current_rotation.mirror_x, current_rotation.mirror_y);
+           current_rotation.swap_xy, current_rotation.mirror_x,
+           current_rotation.mirror_y);
   esp_lcd_panel_swap_xy(*ret_panel, current_rotation.swap_xy);
-  esp_lcd_panel_mirror(*ret_panel, current_rotation.mirror_x, current_rotation.mirror_y);
+  esp_lcd_panel_mirror(*ret_panel, current_rotation.mirror_x,
+                       current_rotation.mirror_y);
 #else
   /* Default configuration if graphics library is disabled */
   esp_lcd_panel_swap_xy(*ret_panel, true);
@@ -661,7 +663,7 @@ err:
  *       in its frame buffer before turning on.
  */
 static void lcd_set_color(uint16_t color) {
-  uint16_t* buffer = (uint16_t*)heap_caps_malloc(
+  uint16_t *buffer = (uint16_t *)heap_caps_malloc(
       BSP_LCD_H_RES * sizeof(uint16_t), MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
   if (NULL == buffer) {
     ESP_LOGE(TAG, "Memory for bitmap is not enough");
@@ -683,7 +685,7 @@ static void lcd_set_color(uint16_t color) {
 }
 
 #if (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
-static lv_display_t* bsp_display_lcd_init(const bsp_display_cfg_t* cfg) {
+static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg) {
   assert(cfg != NULL);
 
   /* Initialize LCD panel using standard BSP API */
@@ -707,11 +709,11 @@ static lv_display_t* bsp_display_lcd_init(const bsp_display_cfg_t* cfg) {
    * but camera/image buffers can use PSRAM */
   esp_lv_adapter_display_config_t disp_cfg =
       ESP_LV_ADAPTER_DISPLAY_SPI_WITH_PSRAM_DEFAULT_CONFIG(
-          panel_handle,
-          panel_io_handle,
-          BSP_LCD_H_RES,  // 320
-          BSP_LCD_V_RES,  // 240
-          ESP_LV_ADAPTER_ROTATE_0  // SPI interface: rotation handled at LCD driver layer (swap_xy=true)
+          panel_handle, panel_io_handle,
+          BSP_LCD_H_RES,          // 320
+          BSP_LCD_V_RES,          // 240
+          ESP_LV_ADAPTER_ROTATE_0 // SPI interface: rotation handled at LCD
+                                  // driver layer (swap_xy=true)
       );
 
   /* Override buffer height if specified (0 = use default from macro)
@@ -723,16 +725,18 @@ static lv_display_t* bsp_display_lcd_init(const bsp_display_cfg_t* cfg) {
 
   /* Force DRAM buffer for SPI DMA compatibility
    * Beta API uses profile.use_psram instead of flags.buff_spiram */
-  disp_cfg.profile.use_psram = false;  // Must use DRAM for SPI DMA
+  disp_cfg.profile.use_psram = false; // Must use DRAM for SPI DMA
 
   /* Configure double buffer if requested
    * Beta API uses profile.require_double_buffer */
   disp_cfg.profile.require_double_buffer = cfg->double_buffer;
 
-  lv_display_t* display = esp_lv_adapter_register_display(&disp_cfg);
+  lv_display_t *display = esp_lv_adapter_register_display(&disp_cfg);
   if (display == NULL) {
     ESP_LOGE(TAG, "Failed to register display with esp_lvgl_adapter");
   }
+
+  lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
 
   return display;
 }
@@ -758,10 +762,10 @@ static esp_err_t bsp_touch_exit_sleep(void) {
   assert(tp);
   return esp_lcd_touch_exit_sleep(tp);
 }
-#endif  // (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
+#endif // (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
 
-esp_err_t bsp_touch_new(const bsp_touch_config_t* config,
-                        esp_lcd_touch_handle_t* ret_touch) {
+esp_err_t bsp_touch_new(const bsp_touch_config_t *config,
+                        esp_lcd_touch_handle_t *ret_touch) {
   /* Initilize I2C */
   BSP_ERROR_CHECK_RETURN_ERR(bsp_i2c_init());
 
@@ -770,9 +774,9 @@ esp_err_t bsp_touch_new(const bsp_touch_config_t* config,
       /* IMPORTANT: x_max/y_max are BEFORE swap_xy transformation
        * Physical touch panel: 240(x) x 320(y)
        * After swap_xy: 320(x) x 240(y) -> matches LCD */
-      .x_max = BSP_LCD_V_RES,       // 240 (before swap)
-      .y_max = BSP_LCD_H_RES,       // 320 (before swap)
-      .rst_gpio_num = GPIO_NUM_NC,  // Shared with LCD reset
+      .x_max = BSP_LCD_V_RES,      // 240 (before swap)
+      .y_max = BSP_LCD_H_RES,      // 320 (before swap)
+      .rst_gpio_num = GPIO_NUM_NC, // Shared with LCD reset
       .int_gpio_num = BSP_LCD_TOUCH_INT,
       .levels =
           {
@@ -796,8 +800,8 @@ esp_err_t bsp_touch_new(const bsp_touch_config_t* config,
   esp_lcd_panel_io_i2c_config_t tp_io_config =
       ESP_LCD_TOUCH_IO_I2C_FT5x06_CONFIG();
   tp_io_config.scl_speed_hz =
-      CONFIG_BSP_I2C_CLK_SPEED_HZ;  // This parameter was introduced together
-                                    // with I2C Driver-NG in IDF v5.2
+      CONFIG_BSP_I2C_CLK_SPEED_HZ; // This parameter was introduced together
+                                   // with I2C Driver-NG in IDF v5.2
 
   ESP_RETURN_ON_ERROR(
       esp_lcd_new_panel_io_i2c(i2c_handle, &tp_io_config, &tp_io_handle), TAG,
@@ -811,7 +815,7 @@ esp_err_t bsp_touch_new(const bsp_touch_config_t* config,
 }
 
 #if (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
-static lv_indev_t* bsp_display_indev_init(lv_display_t* disp) {
+static lv_indev_t *bsp_display_indev_init(lv_display_t *disp) {
   BSP_ERROR_CHECK_RETURN_NULL(bsp_touch_new(NULL, &tp));
   assert(tp);
 
@@ -819,7 +823,7 @@ static lv_indev_t* bsp_display_indev_init(lv_display_t* disp) {
   esp_lv_adapter_touch_config_t touch_cfg =
       ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, tp);
 
-  lv_indev_t* touch_indev = esp_lv_adapter_register_touch(&touch_cfg);
+  lv_indev_t *touch_indev = esp_lv_adapter_register_touch(&touch_cfg);
   if (touch_indev == NULL) {
     ESP_LOGE(TAG, "Failed to register touch with esp_lvgl_adapter");
   }
@@ -827,11 +831,10 @@ static lv_indev_t* bsp_display_indev_init(lv_display_t* disp) {
   return touch_indev;
 }
 
-lv_display_t* bsp_display_start(void) {
+lv_display_t *bsp_display_start(void) {
   bsp_display_cfg_t cfg = {
-      // Reduce buffer height to save DRAM (20 lines = 12.8KB, matches 14-handheld)
       // Note: Must use internal DRAM (not PSRAM) for SPI DMA compatibility
-      .buffer_height = 20,  // 20 lines instead of full screen (240)
+      .buffer_height = 20, // 20 lines instead of full screen (240)
 #if CONFIG_BSP_LCD_DRAW_BUF_DOUBLE
       .double_buffer = 1,
 #else
@@ -839,18 +842,19 @@ lv_display_t* bsp_display_start(void) {
 #endif
       .flags = {
           .buff_dma = true,
-          .buff_spiram = false,  // Must use DRAM for SPI DMA (PSRAM causes "spi
-                                 // transmit failed")
+          .buff_spiram = false, // Must use DRAM for SPI DMA (PSRAM causes "spi
+                                // transmit failed")
       }};
   return bsp_display_start_with_config(&cfg);
 }
 
-lv_display_t* bsp_display_start_with_config(const bsp_display_cfg_t* cfg) {
+lv_display_t *bsp_display_start_with_config(const bsp_display_cfg_t *cfg) {
   assert(cfg != NULL);
 
   /* Initialize esp_lvgl_adapter */
   esp_lv_adapter_config_t adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG();
-  adapter_cfg.stack_in_psram = true;  // Put LVGL task stack in PSRAM to save DRAM
+  adapter_cfg.stack_in_psram =
+      true; // Put LVGL task stack in PSRAM to save DRAM
   BSP_ERROR_CHECK_RETURN_NULL(esp_lv_adapter_init(&adapter_cfg));
 
   BSP_ERROR_CHECK_RETURN_NULL(bsp_display_brightness_init());
@@ -865,31 +869,36 @@ lv_display_t* bsp_display_start_with_config(const bsp_display_cfg_t* cfg) {
   return disp;
 }
 
-lv_indev_t* bsp_display_get_input_dev(void) { return disp_indev; }
+lv_indev_t *bsp_display_get_input_dev(void) { return disp_indev; }
 
 esp_lcd_panel_handle_t bsp_display_get_panel(void) { return panel_handle; }
 
 /**
  * @brief Reinitialize LCD with new rotation configuration
  *
- * WARNING: This function is a simplified implementation that requires UI recreation
- * after successful reinitialization. Complete implementation would be more complex.
+ * WARNING: This function is a simplified implementation that requires UI
+ * recreation after successful reinitialization. Complete implementation would
+ * be more complex.
  *
  * @param rotation LVGL rotation angle (0/90/180/270)
  * @return esp_err_t
  */
 esp_err_t bsp_display_reinit_with_rotation(lv_disp_rotation_t rotation) {
-    ESP_LOGI(TAG, "LCD reinit not fully implemented yet - rotation not applied");
-    ESP_LOGW(TAG, "SPI interface requires LCD driver-level rotation configuration");
-    ESP_LOGW(TAG, "Runtime rotation change requires complex display reinitialization");
-    return ESP_ERR_NOT_SUPPORTED;
+  ESP_LOGI(TAG, "LCD reinit not fully implemented yet - rotation not applied");
+  ESP_LOGW(TAG,
+           "SPI interface requires LCD driver-level rotation configuration");
+  ESP_LOGW(TAG,
+           "Runtime rotation change requires complex display reinitialization");
+  return ESP_ERR_NOT_SUPPORTED;
 }
 
-void bsp_display_rotate(lv_display_t* disp, lv_disp_rotation_t rotation) {
+void bsp_display_rotate(lv_display_t *disp, lv_disp_rotation_t rotation) {
   // DEPRECATED: lv_disp_set_rotation does not work correctly for SPI interface
   // SPI interface requires LCD driver-level rotation (swap_xy/mirror)
   ESP_LOGW(TAG, "bsp_display_rotate() deprecated for SPI interface");
-  ESP_LOGW(TAG, "Use bsp_display_reinit_with_rotation() instead (not fully implemented)");
+  ESP_LOGW(
+      TAG,
+      "Use bsp_display_reinit_with_rotation() instead (not fully implemented)");
 }
 
 bool bsp_display_lock(uint32_t timeout_ms) {
@@ -911,25 +920,9 @@ esp_err_t bsp_display_exit_sleep(void) {
   BSP_ERROR_CHECK_RETURN_ERR(bsp_touch_exit_sleep());
   return ESP_OK;
 }
-#endif  // (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
+#endif // (BSP_CONFIG_NO_GRAPHIC_LIB == 0)
 
-// NOTE: Button support disabled - requires update for button v3 API
-// TODO: Implement button support using button v3 API if needed
-/*
-static uint8_t bsp_get_main_button(void* button_driver) {
-  assert(tp);
-#if (CONFIG_ESP_LCD_TOUCH_MAX_BUTTONS > 0)
-  uint8_t home_btn_val = 0x00;
-  esp_lcd_touch_get_button_state(tp, 0, &home_btn_val);
-  return home_btn_val ? true : false;
-#else
-  ESP_LOGE(TAG, "Button main is inaccessible");
-  return false;
-#endif
-}
-*/
-
-esp_err_t bsp_iot_button_create(button_handle_t btn_array[], int* btn_cnt,
+esp_err_t bsp_iot_button_create(button_handle_t btn_array[], int *btn_cnt,
                                 int btn_array_size) {
   ESP_LOGW(TAG, "Button support not implemented yet for button v3 API");
   if (btn_cnt) {
@@ -955,7 +948,7 @@ esp_err_t bsp_io_expander_init(void) {
   }
 
   /* Create PCA9557 device configuration */
-  i2c_device_config_t* dev_cfg =
+  i2c_device_config_t *dev_cfg =
       PCA9557_I2C_CreateDeviceConfig(BSP_PCA9557_I2C_ADDR);
   if (dev_cfg == NULL) {
     ESP_LOGE(TAG, "PCA9557 CreateDeviceConfig failed");
@@ -1095,7 +1088,7 @@ esp_err_t bsp_imu_init(void) {
   return ESP_OK;
 }
 
-esp_err_t bsp_imu_read(bsp_imu_data_t* data) {
+esp_err_t bsp_imu_read(bsp_imu_data_t *data) {
   if (!qmi8658_initialized) {
     ESP_LOGE(TAG, "QMI8658 not initialized");
     return ESP_ERR_INVALID_STATE;
@@ -1145,11 +1138,11 @@ esp_err_t bsp_camera_init(void) {
 
   /* Configure camera using esp32-camera component */
   camera_config_t camera_config = {
-      .pin_pwdn = GPIO_NUM_NC,   // Power controlled by PCA9557
-      .pin_reset = GPIO_NUM_NC,  // No dedicated reset pin
+      .pin_pwdn = GPIO_NUM_NC,  // Power controlled by PCA9557
+      .pin_reset = GPIO_NUM_NC, // No dedicated reset pin
       .pin_xclk = BSP_CAMERA_XCLK,
-      .pin_sccb_sda = GPIO_NUM_NC,  // -1: Reuse BSP I2C bus (don't create new)
-      .pin_sccb_scl = GPIO_NUM_NC,  // -1: Reuse BSP I2C bus (don't create new)
+      .pin_sccb_sda = GPIO_NUM_NC, // -1: Reuse BSP I2C bus (don't create new)
+      .pin_sccb_scl = GPIO_NUM_NC, // -1: Reuse BSP I2C bus (don't create new)
       .pin_d7 = BSP_CAMERA_D7,
       .pin_d6 = BSP_CAMERA_D6,
       .pin_d5 = BSP_CAMERA_D5,
@@ -1162,18 +1155,19 @@ esp_err_t bsp_camera_init(void) {
       .pin_href = BSP_CAMERA_HREF,
       .pin_pclk = BSP_CAMERA_PCLK,
 
-      .sccb_i2c_port = BSP_I2C_NUM,  // Use BSP's shared I2C bus
+      .sccb_i2c_port = BSP_I2C_NUM, // Use BSP's shared I2C bus
 
-      .xclk_freq_hz = 20000000,  // 20MHz XCLK
+      .xclk_freq_hz = 20000000, // 20MHz XCLK
       .ledc_timer = LEDC_TIMER_0,
       .ledc_channel = LEDC_CHANNEL_0,
 
-      .pixel_format = PIXFORMAT_RGB565,  // RGB565 for LCD display
-      .frame_size = FRAMESIZE_QVGA,      // 320x240 resolution (full resolution for canvas display)
-      .jpeg_quality = 12,  // JPEG quality (0-63, lower is higher quality)
-      .fb_count = 2,       // Double buffering
-      .fb_location = CAMERA_FB_IN_PSRAM,   // Use PSRAM for frame buffers
-      .grab_mode = CAMERA_GRAB_WHEN_EMPTY  // Grab frames when buffer is empty
+      .pixel_format = PIXFORMAT_RGB565, // RGB565 for LCD display
+      .frame_size = FRAMESIZE_QVGA, // 320x240 resolution (full resolution for
+                                    // canvas display)
+      .jpeg_quality = 12, // JPEG quality (0-63, lower is higher quality)
+      .fb_count = 2,      // Double buffering
+      .fb_location = CAMERA_FB_IN_PSRAM,  // Use PSRAM for frame buffers
+      .grab_mode = CAMERA_GRAB_WHEN_EMPTY // Grab frames when buffer is empty
   };
 
   /* Initialize camera using esp32-camera component */
@@ -1188,4 +1182,4 @@ esp_err_t bsp_camera_init(void) {
   ESP_LOGI(TAG, "Camera initialized successfully");
   return ESP_OK;
 }
-#endif  // CONFIG_BSP_CAMERA_SUPPORT
+#endif // CONFIG_BSP_CAMERA_SUPPORT
