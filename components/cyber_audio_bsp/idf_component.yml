@@ -46,5 +46,3 @@ dependencies:
     public: true
     rules:
       - if: "idf_version >= 5.3"
-
-  

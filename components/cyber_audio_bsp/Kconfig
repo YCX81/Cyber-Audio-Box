@@ -89,7 +89,7 @@ menu "Board Support Package(CYBER_AUDIO_BOX)"
         help
             Whether to enable double framebuf.
     endmenu
-    
+
     config BSP_I2S_NUM
         int "I2S peripheral index"
         default 1

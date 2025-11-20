@@ -21,7 +21,6 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_types.h"
 
-
 /** \addtogroup g04_display
  *  @{
  */
@@ -49,7 +48,7 @@ extern "C" {
  *
  */
 typedef struct {
-  int max_transfer_sz; /*!< Maximum transfer size, in bytes. */
+    int max_transfer_sz; /*!< Maximum transfer size, in bytes. */
 } bsp_display_config_t;
 
 /**
