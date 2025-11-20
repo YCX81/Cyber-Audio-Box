@@ -27,16 +27,16 @@ repos:
       - id: codespell
         args: ['--ignore-words-list', 'crate,nd,sav,ser,dout']
 
+  # ESP-IDF official astyle formatter
+  - repo: https://github.com/espressif/astyle_py.git
+    rev: v1.0.5
+    hooks:
+      - id: astyle_py
+        args: ['--astyle-version=3.4.7', '--rules=tools/ci/astyle-rules.yml']
+
   # Local hooks
   - repo: local
     hooks:
-      # C/C++ code formatting with AStyle
-      - id: astyle-wrapper
-        name: "AStyle Formatter (C/C++)"
-        entry: bash scripts/format.sh
-        language: script
-        types: [c, c++]
-        files: \.(c|h)$
 
       # CMake files formatting (optional, requires cmakelint)
       - id: cmake-lint

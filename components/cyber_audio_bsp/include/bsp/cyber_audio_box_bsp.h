@@ -82,6 +82,7 @@
  *  @note Power amplifier is controlled via PCA9557 IO expander
  *  @{
  */
+#define BSP_ES7210_I2C_ADDR (0x82)       // Hardware-specific I2C address for ES7210
 #define BSP_I2S_SCLK (GPIO_NUM_14)
 #define BSP_I2S_MCLK (GPIO_NUM_38)
 #define BSP_I2S_LCLK (GPIO_NUM_13)
@@ -191,12 +192,12 @@ esp_err_t bsp_io_expander_set_dvp_pwdn(uint8_t level);
  * @brief IMU data structure
  */
 typedef struct {
-  float acc_x;   /*!< Accelerometer X-axis (g) */
-  float acc_y;   /*!< Accelerometer Y-axis (g) */
-  float acc_z;   /*!< Accelerometer Z-axis (g) */
-  float gyro_x;  /*!< Gyroscope X-axis (dps) */
-  float gyro_y;  /*!< Gyroscope Y-axis (dps) */
-  float gyro_z;  /*!< Gyroscope Z-axis (dps) */
+    float acc_x;   /*!< Accelerometer X-axis (g) */
+    float acc_y;   /*!< Accelerometer Y-axis (g) */
+    float acc_z;   /*!< Accelerometer Z-axis (g) */
+    float gyro_x;  /*!< Gyroscope X-axis (dps) */
+    float gyro_y;  /*!< Gyroscope Y-axis (dps) */
+    float gyro_z;  /*!< Gyroscope Z-axis (dps) */
 } bsp_imu_data_t;
 
 /**
@@ -255,8 +256,8 @@ esp_err_t bsp_camera_init(void);
  *  @{
  */
 typedef enum {
-  BSP_BUTTON_MAIN = 0,  // Touchscreen button
-  BSP_BUTTON_NUM = 1
+    BSP_BUTTON_MAIN = 0,  // Touchscreen button
+    BSP_BUTTON_NUM = 1
 } bsp_button_t;
 /** @} */  // end of buttons
 
@@ -466,12 +467,12 @@ esp_err_t bsp_spiffs_unmount(void);
  * @brief BSP SD card configuration structure
  */
 typedef struct {
-  const esp_vfs_fat_sdmmc_mount_config_t* mount;
-  sdmmc_host_t* host;
-  union {
-    const sdmmc_slot_config_t* sdmmc;
-    const sdspi_device_config_t* sdspi;
-  } slot;
+    const esp_vfs_fat_sdmmc_mount_config_t* mount;
+    sdmmc_host_t* host;
+    union {
+        const sdmmc_slot_config_t* sdmmc;
+        const sdspi_device_config_t* sdspi;
+    } slot;
 } bsp_sdcard_cfg_t;
 
 /**
@@ -603,12 +604,12 @@ esp_err_t bsp_sdcard_sdspi_mount(bsp_sdcard_cfg_t* cfg);
  * @note Simplified for esp_lvgl_adapter - most config is in adapter defaults
  */
 typedef struct {
-  uint32_t buffer_height; /*!< Height of buffer in lines (0 = use full screen height) */
-  bool double_buffer;     /*!< True, if should be allocated two buffers */
-  struct {
-    unsigned int buff_dma : 1;    /*!< Allocated LVGL buffer will be DMA capable */
-    unsigned int buff_spiram : 1; /*!< Allocated LVGL buffer will be in PSRAM */
-  } flags;
+    uint32_t buffer_height; /*!< Height of buffer in lines (0 = use full screen height) */
+    bool double_buffer;     /*!< True, if should be allocated two buffers */
+    struct {
+        unsigned int buff_dma : 1;    /*!< Allocated LVGL buffer will be DMA capable */
+        unsigned int buff_spiram : 1; /*!< Allocated LVGL buffer will be in PSRAM */
+    } flags;
 } bsp_display_cfg_t;
 
 /**
@@ -727,7 +728,7 @@ esp_err_t bsp_display_reinit_with_rotation(lv_disp_rotation_t rotation);
  * Button
  *
  * There are three buttons on ESP-BOX:
- *  - Reset:  Not programable
+ *  - Reset:  Not programmable
  *  - Config: Controls boot mode during reset. Can be programmed after
  * application starts
  *  - Mute:   This button is wired to Logic Gates and its result is mapped to
@@ -750,7 +751,7 @@ esp_err_t bsp_display_reinit_with_rotation(lv_disp_rotation_t rotation);
  * @return
  *     - ESP_OK               All buttons initialized
  *     - ESP_ERR_INVALID_ARG  btn_array is too small or NULL
- *     - ESP_FAIL             Underlaying iot_button_create failed
+ *     - ESP_FAIL             Underlying iot_button_create failed
  */
 esp_err_t bsp_iot_button_create(button_handle_t btn_array[], int* btn_cnt,
                                 int btn_array_size);
