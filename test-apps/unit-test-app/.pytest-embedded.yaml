@@ -1,0 +1,29 @@
+# pytest-embedded configuration for automatic build and flash
+
+# Build configuration
+build:
+  # Build the project before testing
+  enabled: true
+  # Build directory
+  build_dir: build
+  # Clean build
+  clean: false
+
+# Flash configuration
+flash:
+  # Flash the project before testing
+  enabled: true
+  # Erase flash before flashing
+  erase: false
+
+# Serial configuration
+serial:
+  # Baud rate for serial communication
+  baud: 115200
+  # Default timeout for expect operations (seconds)
+  timeout: 30
+
+# ESP-IDF specific settings
+idf:
+  # Use IDF environment
+  enabled: true

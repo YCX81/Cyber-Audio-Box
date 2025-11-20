@@ -1,0 +1,7 @@
+# Python dependencies for running pytest tests
+# Install with: pip install -r requirements.txt
+
+pytest>=7.0.0
+pytest-embedded>=1.0.0
+pytest-embedded-serial-esp>=1.0.0
+pytest-embedded-idf>=1.0.0
