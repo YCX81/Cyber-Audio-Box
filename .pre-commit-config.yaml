@@ -1,0 +1,57 @@
+# See https://pre-commit.com for more information
+default_stages: [pre-commit]
+
+repos:
+  # Common pre-commit hooks for basic file hygiene
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.5.0
+    hooks:
+      - id: trailing-whitespace
+        exclude: |
+          (?x)^(
+            .+\.(md|rst|bin|yuv|rgb|gray)$
+          )
+      - id: end-of-file-fixer
+        exclude: |
+          (?x)^(
+            .+\.(md|rst|bin|yuv|rgb|gray)$
+          )
+      - id: check-executables-have-shebangs
+      - id: mixed-line-ending
+        args: ['-f=lf']
+
+  # Spell checking
+  - repo: https://github.com/codespell-project/codespell
+    rev: v2.3.0
+    hooks:
+      - id: codespell
+        args: ['--ignore-words-list', 'crate,nd,sav,ser,dout']
+
+  # Local hooks
+  - repo: local
+    hooks:
+      # C/C++ code formatting with AStyle
+      - id: astyle-wrapper
+        name: "AStyle Formatter (C/C++)"
+        entry: bash scripts/format.sh
+        language: script
+        types: [c, c++]
+        files: \.(c|h)$
+
+      # CMake files formatting (optional, requires cmakelint)
+      - id: cmake-lint
+        name: Check CMake Files Format
+        entry: cmakelint --linelength=120 --spaces=4 --filter=-whitespace/indent
+        language: python
+        additional_dependencies:
+          - cmakelint==1.4.1
+        files: 'CMakeLists.txt$|\.cmake$'
+        exclude: 'esp-bsp/|esp-who/'
+
+  # Commit message format check (optional, enforces conventional commits)
+  # Uncomment if you want to enforce commit message conventions
+  # - repo: https://github.com/espressif/conventional-precommit-linter
+  #   rev: v1.10.0
+  #   hooks:
+  #     - id: conventional-precommit-linter
+  #       stages: [commit-msg]
