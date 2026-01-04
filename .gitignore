@@ -35,4 +35,5 @@ sdkconfig.*.old
 *.log
 
 #参考代码
-/esp-who
+/esp-who.claude/
+CLAUDE.md
