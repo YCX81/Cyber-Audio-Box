@@ -25,7 +25,14 @@
 #include "esp_camera.h"
 #endif
 
+// Performance monitoring constants
+#define PERFMON_TASK_STACK_SIZE 4096
+#define PERFMON_TASK_PRIORITY 2        // Low priority to minimize impact
+#define PERFMON_UPDATE_INTERVAL_MS 5000 // 5 seconds
+#define PERFMON_MAX_TASKS 20           // Maximum tasks to monitor
+
 static const char *TAG = "BSP_TEST";
+static const char *PERFMON_TAG = "PERFMON";
 
 // Event group for synchronization
 EventGroupHandle_t test_event_group;
@@ -61,32 +68,218 @@ static esp_codec_dev_handle_t g_mic_codec = NULL;
 #define MIC_INIT_BIT (1 << 7)
 
 /******************************************************************************
- * Memory Usage Monitor
+ * Performance Monitoring
  *****************************************************************************/
-static void display_memory_usage(void)
+
+/**
+ * @brief Calculate and print real-time CPU usage statistics
+ *
+ * This function samples task runtime statistics over a short period and
+ * calculates the CPU usage percentage for each task. For dual-core ESP32-S3,
+ * IDLE0 and IDLE1 tasks represent idle time on Core 0 and Core 1 respectively.
+ */
+static void print_cpu_usage(void)
+{
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+    TaskStatus_t *start_array = NULL;
+    TaskStatus_t *end_array = NULL;
+    UBaseType_t start_count, end_count;
+    uint32_t start_time, end_time;
+    uint32_t total_elapsed;
+
+    // Allocate arrays for task status
+    start_array = heap_caps_malloc(PERFMON_MAX_TASKS * sizeof(TaskStatus_t),
+                                   MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    end_array = heap_caps_malloc(PERFMON_MAX_TASKS * sizeof(TaskStatus_t),
+                                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+    if (start_array == NULL || end_array == NULL) {
+        ESP_LOGE(PERFMON_TAG, "Failed to allocate memory for task arrays");
+        goto cleanup;
+    }
+
+    // Take first snapshot
+    start_count = uxTaskGetSystemState(start_array, PERFMON_MAX_TASKS, &start_time);
+    if (start_count == 0) {
+        ESP_LOGE(PERFMON_TAG, "Failed to get system state (start)");
+        goto cleanup;
+    }
+
+    // Wait for sampling period (100ms)
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    // Take second snapshot
+    end_count = uxTaskGetSystemState(end_array, PERFMON_MAX_TASKS, &end_time);
+    if (end_count == 0) {
+        ESP_LOGE(PERFMON_TAG, "Failed to get system state (end)");
+        goto cleanup;
+    }
+
+    total_elapsed = end_time - start_time;
+    if (total_elapsed == 0) {
+        ESP_LOGW(PERFMON_TAG, "No time elapsed between snapshots");
+        goto cleanup;
+    }
+
+    ESP_LOGI(PERFMON_TAG, "========== CPU Usage (100ms sample) ==========");
+
+    float idle0_percent = 0.0f;
+    float idle1_percent = 0.0f;
+
+    // Match tasks and calculate delta runtime
+    for (int i = 0; i < end_count; i++) {
+        for (int j = 0; j < start_count; j++) {
+            if (end_array[i].xTaskNumber == start_array[j].xTaskNumber) {
+                uint32_t task_time = end_array[i].ulRunTimeCounter -
+                                     start_array[j].ulRunTimeCounter;
+                float percent = (task_time * 100.0f) / total_elapsed;
+
+                // Track IDLE tasks for per-core calculation
+                if (strcmp(end_array[i].pcTaskName, "IDLE0") == 0) {
+                    idle0_percent = percent;
+                } else if (strcmp(end_array[i].pcTaskName, "IDLE1") == 0) {
+                    idle1_percent = percent;
+                }
+
+                // Print tasks with > 0.1% usage
+                if (percent > 0.1f) {
+                    ESP_LOGI(PERFMON_TAG, "  %-16s: %5.2f%%  HWM:%4lu",
+                             end_array[i].pcTaskName, percent,
+                             (unsigned long)end_array[i].usStackHighWaterMark);
+                }
+                break;
+            }
+        }
+    }
+
+    // Calculate per-core CPU usage (100% - IDLE percentage)
+    float core0_usage = 50.0f - idle0_percent;
+    float core1_usage = 50.0f - idle1_percent;
+    if (core0_usage < 0) {
+        core0_usage = 0;
+    }
+    if (core1_usage < 0) {
+        core1_usage = 0;
+    }
+    core0_usage = (core0_usage / 50.0f) * 100.0f;
+    core1_usage = (core1_usage / 50.0f) * 100.0f;
+
+    ESP_LOGI(PERFMON_TAG, "  Core0: %.1f%% | Core1: %.1f%%", core0_usage, core1_usage);
+    ESP_LOGI(PERFMON_TAG, "==============================================");
+
+cleanup:
+    if (start_array) {
+        heap_caps_free(start_array);
+    }
+    if (end_array) {
+        heap_caps_free(end_array);
+    }
+#else
+    ESP_LOGW(PERFMON_TAG, "Runtime stats not enabled");
+#endif
+}
+
+/**
+ * @brief Display comprehensive memory usage statistics
+ */
+static void display_memory_stats(void)
 {
     size_t total_dram = heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
     size_t free_dram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     size_t used_dram = total_dram - free_dram;
+    size_t dram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    size_t dram_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
 
     size_t total_psram = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
     size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     size_t used_psram = total_psram - free_psram;
-
-    size_t dram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     size_t psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+    size_t psram_min = heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM);
 
-    ESP_LOGI(TAG, "========== Memory Status ==========");
-    ESP_LOGI(TAG,
-             "DRAM Total: %zu bytes, Used: %zu (%.1f%%), Free: %zu, Largest: %zu",
-             total_dram, used_dram, (float)used_dram / total_dram * 100,
-             free_dram, dram_largest);
-    ESP_LOGI(
-        TAG,
-        "PSRAM Total: %zu bytes, Used: %zu (%.1f%%), Free: %zu, Largest: %zu",
-        total_psram, used_psram, (float)used_psram / total_psram * 100,
-        free_psram, psram_largest);
-    ESP_LOGI(TAG, "===================================");
+    ESP_LOGI(PERFMON_TAG, "========== Memory Status ==========");
+    ESP_LOGI(PERFMON_TAG, "DRAM:  %zuKB/%zuKB (%.1f%%) Largest:%zuKB Min:%zuKB",
+             used_dram / 1024, total_dram / 1024,
+             (float)used_dram / total_dram * 100,
+             dram_largest / 1024, dram_min / 1024);
+    ESP_LOGI(PERFMON_TAG, "PSRAM: %zuKB/%zuKB (%.1f%%) Largest:%zuKB Min:%zuKB",
+             used_psram / 1024, total_psram / 1024,
+             (float)used_psram / total_psram * 100,
+             psram_largest / 1024, psram_min / 1024);
+    ESP_LOGI(PERFMON_TAG, "===================================");
+}
+
+/**
+ * @brief Print task list with stack watermark and state
+ */
+static void print_task_list(void)
+{
+    TaskStatus_t *task_array;
+    UBaseType_t task_count;
+    uint32_t total_runtime;
+
+    task_count = uxTaskGetNumberOfTasks();
+    if (task_count == 0) {
+        ESP_LOGW(PERFMON_TAG, "No tasks found");
+        return;
+    }
+
+    task_array = heap_caps_malloc(task_count * sizeof(TaskStatus_t),
+                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (task_array == NULL) {
+        ESP_LOGE(PERFMON_TAG, "Failed to allocate task list");
+        return;
+    }
+
+    task_count = uxTaskGetSystemState(task_array, task_count, &total_runtime);
+
+    ESP_LOGI(PERFMON_TAG, "========== Task List (%lu) ==========",
+             (unsigned long)task_count);
+    ESP_LOGI(PERFMON_TAG, "%-12s %-8s Pri  HWM", "Name", "State");
+
+    const char *states[] = {"Run", "Ready", "Block", "Susp", "Del", "Inv"};
+
+    for (int i = 0; i < task_count; i++) {
+        eTaskState state = task_array[i].eCurrentState;
+        const char *state_name = (state <= eInvalid) ? states[state] : "?";
+
+        UBaseType_t hwm = task_array[i].usStackHighWaterMark;
+        uint32_t hwm_bytes = hwm * sizeof(StackType_t);
+        const char *warn = (hwm_bytes < 256) ? "!" : "";
+
+        ESP_LOGI(PERFMON_TAG, "%-12s %-8s %2lu   %4luB %s",
+                 task_array[i].pcTaskName, state_name,
+                 (unsigned long)task_array[i].uxCurrentPriority,
+                 (unsigned long)hwm_bytes, warn);
+    }
+    ESP_LOGI(PERFMON_TAG, "=====================================");
+
+    heap_caps_free(task_array);
+}
+
+/**
+ * @brief Performance monitoring task - runs every 5 seconds
+ */
+static void perfmon_task(void *pvParameters)
+{
+    ESP_LOGI(PERFMON_TAG, "Performance monitor started on Core %d", xPortGetCoreID());
+
+    // Initial delay to let system stabilize
+    vTaskDelay(pdMS_TO_TICKS(3000));
+
+    while (1) {
+        ESP_LOGI(PERFMON_TAG, "");
+        ESP_LOGI(PERFMON_TAG, "########## PERFORMANCE REPORT ##########");
+
+        print_cpu_usage();
+        display_memory_stats();
+        print_task_list();
+
+        ESP_LOGI(PERFMON_TAG, "########################################");
+        ESP_LOGI(PERFMON_TAG, "");
+
+        // Wait for remaining interval (subtract 100ms for CPU sampling)
+        vTaskDelay(pdMS_TO_TICKS(PERFMON_UPDATE_INTERVAL_MS - 100));
+    }
 }
 
 // Note: Individual I2C and IO Expander tests removed
@@ -96,7 +289,7 @@ static void display_memory_usage(void)
 /******************************************************************************
  * QMI8658 IMU Sensor Test
  *****************************************************************************/
-static esp_err_t test_imu_sensor(void)
+static esp_err_t __attribute__((unused)) test_imu_sensor(void)
 {
     ESP_LOGI(TAG, "[TEST] Testing QMI8658 IMU Sensor (already initialized by "
              "bsp_board_init)...");
@@ -1151,12 +1344,14 @@ void app_main(void)
     xTaskCreatePinnedToCore(imu_monitor_task, "imu_monitor", 4096, NULL, 5, NULL,
                             1);
 
+    // Start Performance Monitoring Task
+    xTaskCreatePinnedToCore(perfmon_task, "perfmon", PERFMON_TASK_STACK_SIZE,
+                            NULL, PERFMON_TASK_PRIORITY, NULL, 0);
+
     ESP_LOGI(TAG, "\n========== All Tests Completed ==========");
 
-    // Main loop - monitor memory usage
+    // Main loop - keep app_main alive (perfmon task handles monitoring)
     while (1) {
-        // display_memory_usage();  // TEMPORARILY DISABLED: Suspected cause of heap
-        // corruption
-        vTaskDelay(pdMS_TO_TICKS(10000)); // Every 10 seconds
+        vTaskDelay(pdMS_TO_TICKS(10000));
     }
 }
