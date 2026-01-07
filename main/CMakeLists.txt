@@ -1,3 +1,3 @@
-idf_component_register(SRCS
+idf_component_register(SRCS "bsp_test_main.c"
                        PRIV_REQUIRES cyber_audio_bsp nvs_flash
                        INCLUDE_DIRS "")
