@@ -47,6 +47,8 @@ static lv_timer_t *s_camera_timer = NULL;   // LVGL timer for display updates
 static camera_fb_t *s_previous_fb = NULL;   // Previous frame for lifecycle management
 static volatile bool camera_preview_running =
     false;                             // volatile for multi-task visibility
+static volatile bool camera_transitioning =
+    false;                             // prevent rapid button clicks
 static lv_obj_t *camera_canvas = NULL; // LVGL canvas widget
 
 // Microphone test globals
@@ -680,10 +682,14 @@ static esp_err_t camera_start_preview(void)
         return ESP_FAIL;
     }
 
+    // Set transitioning flag to block rapid clicks
+    camera_transitioning = true;
+
     // 1. Create queue with size=2 (double buffering)
     frame_queue = xQueueCreate(2, sizeof(camera_fb_t *));
     if (frame_queue == NULL) {
         ESP_LOGE(TAG, "[CAMERA] Failed to create frame queue");
+        camera_transitioning = false;
         return ESP_ERR_NO_MEM;
     }
 
@@ -704,12 +710,14 @@ static esp_err_t camera_start_preview(void)
         producer_task_handle = NULL;
         vQueueDelete(frame_queue);
         frame_queue = NULL;
+        camera_transitioning = false;
         return ESP_FAIL;
     }
 
     // 4. Show canvas widget (already inside LVGL context from button callback)
     lv_obj_clear_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
 
+    camera_transitioning = false;
     ESP_LOGI(TAG, "[CAMERA] Preview started (LVGL timer architecture)");
     return ESP_OK;
 }
@@ -725,6 +733,9 @@ static esp_err_t camera_stop_preview(void)
     if (!camera_preview_running) {
         return ESP_OK;
     }
+
+    // Set transitioning flag to block rapid clicks
+    camera_transitioning = true;
 
     // 1. Set flag to stop producer task
     camera_preview_running = false;
@@ -761,6 +772,7 @@ static esp_err_t camera_stop_preview(void)
     // 6. Hide canvas widget (already inside LVGL context from button callback)
     lv_obj_add_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
 
+    camera_transitioning = false;
     ESP_LOGI(TAG, "[CAMERA] Preview stopped");
     return ESP_OK;
 }
@@ -971,11 +983,16 @@ static void camera_preview_btn_cb(lv_event_t *e)
 {
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_CLICKED) {
+        // Ignore rapid clicks during state transition
+        if (camera_transitioning) {
+            ESP_LOGW(TAG, "[CAMERA] Ignoring click - transition in progress");
+            return;
+        }
+
         lv_obj_t *btn = lv_event_get_target(e);
         lv_obj_t *label = lv_obj_get_child(btn, 0);
 
         if (camera_preview_running) {
-            // Safe - timer deletion happens in same LVGL context, no deadlock
             camera_stop_preview();
             lv_label_set_text(label, "Start Preview");
         } else {
