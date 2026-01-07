@@ -289,7 +289,7 @@ static void perfmon_task(void *pvParameters)
 /******************************************************************************
  * QMI8658 IMU Sensor Test
  *****************************************************************************/
-static esp_err_t __attribute__((unused)) test_imu_sensor(void)
+static esp_err_t test_imu_sensor(void)
 {
     ESP_LOGI(TAG, "[TEST] Testing QMI8658 IMU Sensor (already initialized by "
              "bsp_board_init)...");
@@ -1309,8 +1309,8 @@ void app_main(void)
     }
 
     // // Test 1: IMU Sensor (initialized by bsp_board_init)
-    // ESP_LOGI(TAG, "\n========== Test 1: IMU Sensor ==========");
-    // test_imu_sensor();
+    ESP_LOGI(TAG, "\n========== Test 1: IMU Sensor ==========");
+    test_imu_sensor();
 
     // Test 2: Display
     ESP_LOGI(TAG, "\n========== Test 2: Display ==========");
