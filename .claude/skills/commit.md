@@ -1,3 +1,8 @@
+---
+name: commit
+description: 提交代码更改，自动生成符合规范的提交信息
+---
+
 # Commit Skill
 
 提交代码更改，自动生成符合规范的提交信息。

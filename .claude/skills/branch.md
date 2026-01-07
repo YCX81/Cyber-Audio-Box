@@ -1,3 +1,8 @@
+---
+name: branch
+description: 分支管理命令，遵循 ESP-IDF 官方工作流规范
+---
+
 # Branch Skill
 
 分支管理命令，遵循 ESP-IDF 官方工作流规范。

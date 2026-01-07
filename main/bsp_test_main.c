@@ -725,7 +725,13 @@ static esp_err_t camera_start_preview(void)
 
     // 4. Canvas remains hidden until first frame arrives in timer callback
 
+#if CONFIG_LOG_MASTER_LEVEL
+    // Suppress logging during preview to prevent UART blocking and display flicker
+    esp_log_set_level_master(ESP_LOG_NONE);
+#endif
+
     camera_transitioning = false;
+    // Note: This log won't output when master level is NONE
     ESP_LOGI(TAG, "[CAMERA] Preview started (LVGL timer architecture)");
     return ESP_OK;
 }
@@ -779,6 +785,11 @@ static esp_err_t camera_stop_preview(void)
 
     // 6. Hide canvas widget (already inside LVGL context from button callback)
     lv_obj_add_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
+
+#if CONFIG_LOG_MASTER_LEVEL
+    // Restore logging after preview stops
+    esp_log_set_level_master(ESP_LOG_INFO);
+#endif
 
     camera_transitioning = false;
     ESP_LOGI(TAG, "[CAMERA] Preview stopped");
