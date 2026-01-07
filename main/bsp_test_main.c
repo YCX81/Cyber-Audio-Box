@@ -40,11 +40,11 @@ EventGroupHandle_t test_event_group;
 // Display handle for rotation testing
 static lv_display_t *g_disp = NULL;
 
-// Camera test globals - Producer-Consumer architecture (following ESP-WHO
-// pattern)
+// Camera test globals - LVGL Timer architecture (eliminates lock contention)
 static QueueHandle_t frame_queue = NULL;
 static TaskHandle_t producer_task_handle = NULL;
-static TaskHandle_t consumer_task_handle = NULL;
+static lv_timer_t *s_camera_timer = NULL;   // LVGL timer for display updates
+static camera_fb_t *s_previous_fb = NULL;   // Previous frame for lifecycle management
 static volatile bool camera_preview_running =
     false;                             // volatile for multi-task visibility
 static lv_obj_t *camera_canvas = NULL; // LVGL canvas widget
@@ -623,71 +623,50 @@ static void swap_rgb565_bytes(void *buf, uint32_t size)
 }
 
 /**
- * @brief Display Consumer Task (runs on Core 0, same as LVGL)
+ * @brief LVGL timer callback for camera display
  *
- * Responsibilities:
- * 1. Receive frame pointers from queue
- * 2. Swap RGB565 bytes for ESP32-S3 (OUTSIDE lock - reduces lock time 97%)
- * 3. Acquire LVGL lock (only for LVGL API calls)
- * 4. Return previous frame buffer
- * 5. Set frame buffer as canvas buffer
- * 6. Release LVGL lock
+ * This callback runs inside lv_timer_handler() which already holds
+ * the LVGL lock, eliminating lock contention with button callbacks.
+ *
+ * @param timer LVGL timer handle (unused)
  */
-static void display_consumer_task(void *pvParameters)
+static void camera_display_timer_cb(lv_timer_t *timer)
 {
-    ESP_LOGI(TAG, "[CAMERA] Consumer task started on Core %d", xPortGetCoreID());
+    (void)timer; // Unused parameter
 
     camera_fb_t *new_fb = NULL;
-    camera_fb_t *previous_fb =
-        NULL; // Hold previous frame for lifecycle management
 
-    while (camera_preview_running) {
-        // 1. Wait for frame pointer from queue
-        if (xQueueReceive(frame_queue, &new_fb, portMAX_DELAY) == pdTRUE) {
-            // Check for NULL end signal
-            if (new_fb == NULL) {
-                break; // Exit signal received
-            }
-
-            // 2. Swap bytes BEFORE acquiring lock (safe - buffer not yet shared with LVGL)
-            //    This reduces lock holding time from ~15ms to ~0.4ms
-            swap_rgb565_bytes(new_fb->buf, new_fb->len);
-
-            // 3. Acquire LVGL lock (only for LVGL API calls)
-            if (bsp_display_lock(100)) {
-                // 4. Return previous frame buffer before displaying new one
-                if (previous_fb) {
-                    esp_camera_fb_return(previous_fb);
-                }
-
-                // 5. Set new frame as canvas buffer
-                lv_canvas_set_buffer(camera_canvas, new_fb->buf, new_fb->width,
-                                     new_fb->height, LV_COLOR_FORMAT_NATIVE);
-
-                bsp_display_unlock();
-
-                // 6. Save current frame as "previous" for next cycle
-                previous_fb = new_fb;
-
-            } else {
-                // Failed to acquire lock - LVGL is busy, drop this frame
-                ESP_LOGW(TAG, "[CAMERA] Failed to acquire LVGL lock. Dropping frame.");
-                esp_camera_fb_return(new_fb);
-            }
-        }
+    // Non-blocking receive - don't block LVGL if no frame available
+    if (xQueueReceive(frame_queue, &new_fb, 0) != pdTRUE) {
+        return;  // No frame available, exit quickly
     }
 
-    // Cleanup: Return last frame buffer
-    ESP_LOGI(TAG, "[CAMERA] Consumer task stopping.");
-    if (previous_fb) {
-        esp_camera_fb_return(previous_fb);
+    // Check for NULL (should not happen with timer architecture)
+    if (new_fb == NULL) {
+        return;
     }
-    consumer_task_handle = NULL;
-    vTaskDelete(NULL);
+
+    // Swap RGB565 bytes (camera: little-endian, display: big-endian)
+    swap_rgb565_bytes(new_fb->buf, new_fb->len);
+
+    // Return previous frame buffer
+    if (s_previous_fb) {
+        esp_camera_fb_return(s_previous_fb);
+    }
+
+    // Set new frame as canvas buffer (no lock needed - already inside lv_timer_handler)
+    lv_canvas_set_buffer(camera_canvas, new_fb->buf, new_fb->width,
+                         new_fb->height, LV_COLOR_FORMAT_NATIVE);
+
+    // Save current frame as "previous" for next cycle
+    s_previous_fb = new_fb;
 }
 
 /**
- * @brief Start camera preview (Producer-Consumer architecture)
+ * @brief Start camera preview (LVGL timer architecture)
+ *
+ * Uses LVGL timer instead of separate consumer task to eliminate
+ * lock contention between button callbacks and display updates.
  */
 static esp_err_t camera_start_preview(void)
 {
@@ -709,27 +688,37 @@ static esp_err_t camera_start_preview(void)
     }
 
     camera_preview_running = true;
+    s_previous_fb = NULL;
 
-    // 2. Create and start producer task on Core 1
+    // 2. Create producer task on Core 1
     xTaskCreatePinnedToCore(camera_producer_task, "CamProducer", 4096, NULL, 5,
                             &producer_task_handle, 1);
 
-    // 3. Create and start consumer task on Core 0 (same as LVGL)
-    xTaskCreatePinnedToCore(display_consumer_task, "LvglConsumer", 4096, NULL, 5,
-                            &consumer_task_handle, 0);
-
-    // 4. Show canvas widget
-    if (bsp_display_lock(100)) {
-        lv_obj_clear_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
-        bsp_display_unlock();
+    // 3. Create LVGL timer (runs inside lv_timer_handler, no lock needed)
+    //    Period: 33ms (~30 FPS) - matches camera frame rate
+    s_camera_timer = lv_timer_create(camera_display_timer_cb, 33, NULL);
+    if (s_camera_timer == NULL) {
+        ESP_LOGE(TAG, "[CAMERA] Failed to create LVGL timer");
+        camera_preview_running = false;
+        vTaskDelete(producer_task_handle);
+        producer_task_handle = NULL;
+        vQueueDelete(frame_queue);
+        frame_queue = NULL;
+        return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "[CAMERA] Preview started (Producer-Consumer architecture)");
+    // 4. Show canvas widget (already inside LVGL context from button callback)
+    lv_obj_clear_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
+
+    ESP_LOGI(TAG, "[CAMERA] Preview started (LVGL timer architecture)");
     return ESP_OK;
 }
 
 /**
- * @brief Stop camera preview (Producer-Consumer architecture)
+ * @brief Stop camera preview (LVGL timer architecture)
+ *
+ * Safe to call from button callback - no deadlock because timer
+ * deletion happens in the same LVGL context.
  */
 static esp_err_t camera_stop_preview(void)
 {
@@ -737,36 +726,40 @@ static esp_err_t camera_stop_preview(void)
         return ESP_OK;
     }
 
-    // 1. Set flag to stop task loops
+    // 1. Set flag to stop producer task
     camera_preview_running = false;
 
-    // 2. Wait for producer task to exit
+    // 2. Delete LVGL timer first (safe - we're inside LVGL callback)
+    if (s_camera_timer != NULL) {
+        lv_timer_delete(s_camera_timer);
+        s_camera_timer = NULL;
+    }
+
+    // 3. Wait for producer task to exit
     while (producer_task_handle != NULL) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
-    // 3. Send NULL as end signal to wake up consumer task
+    // 4. Drain queue and return remaining frames
     if (frame_queue != NULL) {
-        camera_fb_t *end_signal = NULL;
-        xQueueSend(frame_queue, &end_signal, 0);
-    }
-
-    // 4. Wait for consumer task to exit
-    while (consumer_task_handle != NULL) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-
-    // 5. Delete queue
-    if (frame_queue != NULL) {
+        camera_fb_t *fb = NULL;
+        while (xQueueReceive(frame_queue, &fb, 0) == pdTRUE) {
+            if (fb != NULL) {
+                esp_camera_fb_return(fb);
+            }
+        }
         vQueueDelete(frame_queue);
         frame_queue = NULL;
     }
 
-    // 6. Hide canvas widget
-    if (bsp_display_lock(100)) {
-        lv_obj_add_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
-        bsp_display_unlock();
+    // 5. Return last frame
+    if (s_previous_fb != NULL) {
+        esp_camera_fb_return(s_previous_fb);
+        s_previous_fb = NULL;
     }
+
+    // 6. Hide canvas widget (already inside LVGL context from button callback)
+    lv_obj_add_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
 
     ESP_LOGI(TAG, "[CAMERA] Preview stopped");
     return ESP_OK;
@@ -979,6 +972,9 @@ static void screen_event_cb(lv_event_t *e)
 #ifdef CONFIG_BSP_CAMERA_SUPPORT
 /**
  * @brief Camera preview button callback
+ *
+ * Safe to call start/stop preview - LVGL timer architecture eliminates
+ * the deadlock that occurred with the old consumer task approach.
  */
 static void camera_preview_btn_cb(lv_event_t *e)
 {
@@ -988,23 +984,12 @@ static void camera_preview_btn_cb(lv_event_t *e)
         lv_obj_t *label = lv_obj_get_child(btn, 0);
 
         if (camera_preview_running) {
+            // Safe - timer deletion happens in same LVGL context, no deadlock
             camera_stop_preview();
             lv_label_set_text(label, "Start Preview");
-            // Hide canvas when preview stops
-            if (camera_canvas) {
-                bsp_display_lock(0);
-                lv_obj_add_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
-                bsp_display_unlock();
-            }
         } else {
             camera_start_preview();
             lv_label_set_text(label, "Stop Preview");
-            // Show canvas when preview starts
-            if (camera_canvas) {
-                bsp_display_lock(0);
-                lv_obj_clear_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
-                bsp_display_unlock();
-            }
         }
     }
 }
