@@ -777,11 +777,10 @@ static esp_err_t test_microphone_record(void)
     if (g_mic_codec == NULL) {
         ESP_LOGE(TAG, "[FAIL] Microphone codec not initialized");
         if (mic_status_label) {
-            bsp_display_lock(0);
+            // No lock needed - already inside LVGL callback context
             lv_label_set_text(mic_status_label, "Mic: Not Initialized!");
             lv_obj_set_style_text_color(mic_status_label, lv_color_hex(0xFF0000),
                                         LV_PART_MAIN);
-            bsp_display_unlock();
         }
         return ESP_FAIL;
     }
@@ -814,11 +813,9 @@ static esp_err_t test_microphone_record(void)
         return ESP_ERR_NO_MEM;
     }
 
-    // Update status label
+    // Update status label (no lock needed - already inside LVGL callback context)
     if (mic_status_label) {
-        bsp_display_lock(0);
         lv_label_set_text(mic_status_label, "Recording... (3s)");
-        bsp_display_unlock();
     }
 
     // Record audio
@@ -834,11 +831,9 @@ static esp_err_t test_microphone_record(void)
     ESP_LOGI(TAG, "[DATA] Recorded %zu bytes (3 seconds at 16kHz stereo)",
              mic_record_size);
 
-    // Update status label
+    // Update status label (no lock needed - already inside LVGL callback context)
     if (mic_status_label) {
-        bsp_display_lock(0);
         lv_label_set_text(mic_status_label, "Recording Complete!");
-        bsp_display_unlock();
     }
 
     esp_codec_dev_close(g_mic_codec);
@@ -882,11 +877,9 @@ static esp_err_t test_microphone_playback(void)
     bsp_io_expander_set_pa_en(1);
     vTaskDelay(pdMS_TO_TICKS(100));
 
-    // Update status label
+    // Update status label (no lock needed - already inside LVGL callback context)
     if (mic_status_label) {
-        bsp_display_lock(0);
         lv_label_set_text(mic_status_label, "Playing...");
-        bsp_display_unlock();
     }
 
     // Playback recorded audio
@@ -901,11 +894,9 @@ static esp_err_t test_microphone_playback(void)
     // Wait for playback to complete
     vTaskDelay(pdMS_TO_TICKS(3100));
 
-    // Update status label
+    // Update status label (no lock needed - already inside LVGL callback context)
     if (mic_status_label) {
-        bsp_display_lock(0);
         lv_label_set_text(mic_status_label, "Playback Complete!");
-        bsp_display_unlock();
     }
 
     // Cleanup
@@ -1017,10 +1008,12 @@ static void mic_playback_btn_cb(lv_event_t *e)
     }
 }
 
-static void create_test_ui(void)
+/**
+ * @brief Internal function to create test UI (called from LVGL context)
+ */
+static void create_test_ui_internal(void)
 {
-    // Lock LVGL mutex
-    bsp_display_lock(0);
+    // No lock needed - running inside LVGL timer context
 
     // Get active screen
     lv_obj_t *scr = lv_scr_act();
@@ -1230,10 +1223,25 @@ static void create_test_ui(void)
     lv_obj_add_event_cb(scr, screen_event_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(scr, screen_event_cb, LV_EVENT_RELEASED, NULL);
 
-    // Unlock LVGL mutex
-    bsp_display_unlock();
-
     ESP_LOGI(TAG, "[UI] Tabview interface created (Status, Camera, Audio)");
+}
+
+/**
+ * @brief One-shot timer callback to create UI in LVGL context
+ */
+static void init_ui_timer_cb(lv_timer_t *timer)
+{
+    create_test_ui_internal();
+    lv_timer_delete(timer);
+}
+
+/**
+ * @brief Schedule UI creation in LVGL context (no lock needed)
+ */
+static void create_test_ui(void)
+{
+    // Create one-shot timer to run in LVGL context
+    lv_timer_create(init_ui_timer_cb, 0, NULL);
 }
 
 /******************************************************************************
