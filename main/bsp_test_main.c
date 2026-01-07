@@ -49,6 +49,8 @@ static volatile bool camera_preview_running =
     false;                             // volatile for multi-task visibility
 static volatile bool camera_transitioning =
     false;                             // prevent rapid button clicks
+static volatile bool camera_first_frame =
+    true;                              // delay canvas show until first frame
 static lv_obj_t *camera_canvas = NULL; // LVGL canvas widget
 
 // Microphone test globals
@@ -660,6 +662,12 @@ static void camera_display_timer_cb(lv_timer_t *timer)
     lv_canvas_set_buffer(camera_canvas, new_fb->buf, new_fb->width,
                          new_fb->height, LV_COLOR_FORMAT_NATIVE);
 
+    // Show canvas after first valid frame arrives (prevents initial garbage display)
+    if (camera_first_frame) {
+        lv_obj_clear_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
+        camera_first_frame = false;
+    }
+
     // Save current frame as "previous" for next cycle
     s_previous_fb = new_fb;
 }
@@ -694,6 +702,7 @@ static esp_err_t camera_start_preview(void)
     }
 
     camera_preview_running = true;
+    camera_first_frame = true;  // Reset first frame flag
     s_previous_fb = NULL;
 
     // 2. Create producer task on Core 1
@@ -714,8 +723,7 @@ static esp_err_t camera_start_preview(void)
         return ESP_FAIL;
     }
 
-    // 4. Show canvas widget (already inside LVGL context from button callback)
-    lv_obj_clear_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
+    // 4. Canvas remains hidden until first frame arrives in timer callback
 
     camera_transitioning = false;
     ESP_LOGI(TAG, "[CAMERA] Preview started (LVGL timer architecture)");
