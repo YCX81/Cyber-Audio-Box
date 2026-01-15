@@ -34,8 +34,8 @@ sdkconfig.*.old
 # 日志文件
 *.log
 
-# Claude Code
-.claude/settings.local.json
+# Claude Code (keep configuration private)
+.claude/
 
 #参考代码
 /esp-who.claude/

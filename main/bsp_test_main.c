@@ -44,7 +44,6 @@ static lv_display_t *g_disp = NULL;
 static QueueHandle_t frame_queue = NULL;
 static TaskHandle_t producer_task_handle = NULL;
 static lv_timer_t *s_camera_timer = NULL;   // LVGL timer for display updates
-static camera_fb_t *s_previous_fb = NULL;   // Previous frame for lifecycle management
 static volatile bool camera_preview_running =
     false;                             // volatile for multi-task visibility
 static volatile bool camera_transitioning =
@@ -52,6 +51,10 @@ static volatile bool camera_transitioning =
 static volatile bool camera_first_frame =
     true;                              // delay canvas show until first frame
 static lv_obj_t *camera_canvas = NULL; // LVGL canvas widget
+
+// Dedicated display buffer for camera (eliminates race condition with LCD DMA)
+static uint8_t *display_buffer = NULL;
+static const size_t DISPLAY_BUFFER_SIZE = 320 * 240 * sizeof(uint16_t); // 153600 bytes (150KB)
 
 // Microphone test globals
 static int16_t *mic_record_buffer = NULL;
@@ -579,6 +582,19 @@ static esp_err_t test_camera_init(void)
 }
 
 /**
+ * @brief Helper function to swap bytes in an RGB565 buffer.
+ *        This converts little-endian data from the camera to big-endian for the display.
+ */
+static void swap_rgb565_bytes(void *buf, uint32_t size)
+{
+    uint16_t *pixels = (uint16_t *)buf;
+    uint32_t num_pixels = size / 2;
+    for (uint32_t i = 0; i < num_pixels; i++) {
+        pixels[i] = __builtin_bswap16(pixels[i]); // Use hardware byte swap instruction
+    }
+}
+
+/**
  * @brief Camera Producer Task (runs on Core 1)
  *
  * Responsibilities:
@@ -614,23 +630,13 @@ static void camera_producer_task(void *pvParameters)
 }
 
 /**
- * @brief Helper function to swap bytes in an RGB565 buffer.
- *        This converts little-endian data from the camera to big-endian for the display.
- */
-static void swap_rgb565_bytes(void *buf, uint32_t size)
-{
-    uint16_t *pixels = (uint16_t *)buf;
-    uint32_t num_pixels = size / 2;
-    for (uint32_t i = 0; i < num_pixels; i++) {
-        pixels[i] = __builtin_bswap16(pixels[i]); // Use hardware byte swap instruction
-    }
-}
-
-/**
- * @brief LVGL timer callback for camera display
+ * @brief LVGL timer callback for camera display (with dedicated display buffer)
  *
  * This callback runs inside lv_timer_handler() which already holds
  * the LVGL lock, eliminating lock contention with button callbacks.
+ *
+ * Architecture: Uses dedicated display buffer to isolate camera PSRAM from LCD DMA,
+ * completely eliminating race conditions and cache coherency issues.
  *
  * @param timer LVGL timer handle (unused)
  */
@@ -650,26 +656,30 @@ static void camera_display_timer_cb(lv_timer_t *timer)
         return;
     }
 
-    // Swap RGB565 bytes (camera: little-endian, display: big-endian)
-    swap_rgb565_bytes(new_fb->buf, new_fb->len);
+    // 1. Copy camera buffer to isolated display buffer
+    //    This ensures camera and LCD never touch the same memory
+    memcpy(display_buffer, new_fb->buf, new_fb->len);
 
-    // Return previous frame buffer
-    if (s_previous_fb) {
-        esp_camera_fb_return(s_previous_fb);
-    }
+    // 2. Perform byte swap on display buffer (not camera buffer!)
+    //    Camera buffer remains unchanged, safe to return immediately
+    swap_rgb565_bytes(display_buffer, new_fb->len);
 
-    // Set new frame as canvas buffer (no lock needed - already inside lv_timer_handler)
-    lv_canvas_set_buffer(camera_canvas, new_fb->buf, new_fb->width,
-                         new_fb->height, LV_COLOR_FORMAT_NATIVE);
+    // 3. Return camera frame immediately - we're done with it
+    //    This maximizes camera driver's double-buffering efficiency
+    esp_camera_fb_return(new_fb);
 
-    // Show canvas after first valid frame arrives (prevents initial garbage display)
+    // Note: s_previous_fb is no longer needed since we return frames immediately
+
+    // 4. Set canvas to use display buffer (isolated from camera)
+    //    LCD DMA will read from stable display buffer, never camera PSRAM
+    lv_canvas_set_buffer(camera_canvas, display_buffer,
+                         320, 240, LV_COLOR_FORMAT_NATIVE);
+
+    // 5. Show canvas after first valid frame arrives (prevents initial garbage display)
     if (camera_first_frame) {
         lv_obj_clear_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
         camera_first_frame = false;
     }
-
-    // Save current frame as "previous" for next cycle
-    s_previous_fb = new_fb;
 }
 
 /**
@@ -701,15 +711,31 @@ static esp_err_t camera_start_preview(void)
         return ESP_ERR_NO_MEM;
     }
 
+    // 2. Allocate dedicated display buffer (150KB PSRAM)
+    //    This buffer isolates camera PSRAM from LCD DMA, eliminating race conditions
+    if (display_buffer == NULL) {
+        display_buffer = (uint8_t *)heap_caps_malloc(
+                             DISPLAY_BUFFER_SIZE,
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                         );
+        if (display_buffer == NULL) {
+            ESP_LOGE(TAG, "[CAMERA] Failed to allocate display buffer (150KB PSRAM)");
+            vQueueDelete(frame_queue);
+            frame_queue = NULL;
+            camera_transitioning = false;
+            return ESP_ERR_NO_MEM;
+        }
+        ESP_LOGI(TAG, "[CAMERA] Display buffer allocated: 150KB PSRAM at %p", display_buffer);
+    }
+
     camera_preview_running = true;
     camera_first_frame = true;  // Reset first frame flag
-    s_previous_fb = NULL;
 
-    // 2. Create producer task on Core 1
+    // 3. Create producer task on Core 1
     xTaskCreatePinnedToCore(camera_producer_task, "CamProducer", 4096, NULL, 5,
                             &producer_task_handle, 1);
 
-    // 3. Create LVGL timer (runs inside lv_timer_handler, no lock needed)
+    // 4. Create LVGL timer (runs inside lv_timer_handler, no lock needed)
     //    Period: 33ms (~30 FPS) - matches camera frame rate
     s_camera_timer = lv_timer_create(camera_display_timer_cb, 33, NULL);
     if (s_camera_timer == NULL) {
@@ -777,13 +803,9 @@ static esp_err_t camera_stop_preview(void)
         frame_queue = NULL;
     }
 
-    // 5. Return last frame
-    if (s_previous_fb != NULL) {
-        esp_camera_fb_return(s_previous_fb);
-        s_previous_fb = NULL;
-    }
+    // Note: s_previous_fb no longer used (frames returned immediately in timer callback)
 
-    // 6. Hide canvas widget (already inside LVGL context from button callback)
+    // 5. Hide canvas widget (already inside LVGL context from button callback)
     lv_obj_add_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
 
 #if CONFIG_LOG_MASTER_LEVEL
