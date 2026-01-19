@@ -21,8 +21,13 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
+#if CONFIG_LV_USE_DEMO_BENCHMARK
+#include "demos/lv_demos.h"  // LVGL benchmark demo
+#endif
+
 #ifdef CONFIG_BSP_CAMERA_SUPPORT
 #include "esp_camera.h"
+#include "esp_cache.h"  // for esp_cache_msync() - cache flush for DMA coherency
 #endif
 
 // Performance monitoring constants
@@ -52,9 +57,10 @@ static volatile bool camera_first_frame =
     true;                              // delay canvas show until first frame
 static lv_obj_t *camera_canvas = NULL; // LVGL canvas widget
 
-// Dedicated display buffer for camera (eliminates race condition with LCD DMA)
-static uint8_t *display_buffer = NULL;
-static const size_t DISPLAY_BUFFER_SIZE = 320 * 240 * sizeof(uint16_t); // 153600 bytes (150KB)
+// Dual display buffers for camera (true double buffering to eliminate tearing)
+static uint8_t *front_buffer = NULL;  // LCD DMA reads from this buffer
+static uint8_t *back_buffer = NULL;   // CPU writes to this buffer
+static const size_t DISPLAY_BUFFER_SIZE = 320 * 240 * sizeof(uint16_t); // 153600 bytes (150KB per buffer)
 
 // Microphone test globals
 static int16_t *mic_record_buffer = NULL;
@@ -630,13 +636,18 @@ static void camera_producer_task(void *pvParameters)
 }
 
 /**
- * @brief LVGL timer callback for camera display (with dedicated display buffer)
+ * @brief LVGL timer callback for camera display (true double buffering)
  *
  * This callback runs inside lv_timer_handler() which already holds
  * the LVGL lock, eliminating lock contention with button callbacks.
  *
- * Architecture: Uses dedicated display buffer to isolate camera PSRAM from LCD DMA,
- * completely eliminating race conditions and cache coherency issues.
+ * Architecture: True double buffering with front/back buffers
+ * - LCD DMA always reads from front_buffer (stable, never modified)
+ * - CPU always writes to back_buffer (safe, not being displayed)
+ * - Buffers are swapped atomically after write completes
+ * - Cache flush ensures DMA sees updated data
+ *
+ * This eliminates all screen tearing caused by read-write conflicts.
  *
  * @param timer LVGL timer handle (unused)
  */
@@ -656,26 +667,33 @@ static void camera_display_timer_cb(lv_timer_t *timer)
         return;
     }
 
-    // 1. Copy camera buffer to isolated display buffer
-    //    This ensures camera and LCD never touch the same memory
-    memcpy(display_buffer, new_fb->buf, new_fb->len);
+    // 1. Write to back buffer (LCD DMA is reading from front buffer - safe!)
+    memcpy(back_buffer, new_fb->buf, new_fb->len);
 
-    // 2. Perform byte swap on display buffer (not camera buffer!)
+    // 2. Perform byte swap on back buffer
     //    Camera buffer remains unchanged, safe to return immediately
-    swap_rgb565_bytes(display_buffer, new_fb->len);
+    swap_rgb565_bytes(back_buffer, new_fb->len);
 
-    // 3. Return camera frame immediately - we're done with it
+    // 3. Flush cache to ensure LCD DMA can see the updated data
+    //    This solves cache coherency issues between CPU writes and DMA reads
+    esp_cache_msync(back_buffer, DISPLAY_BUFFER_SIZE, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+
+    // 4. Return camera frame immediately - we're done with it
     //    This maximizes camera driver's double-buffering efficiency
     esp_camera_fb_return(new_fb);
 
-    // Note: s_previous_fb is no longer needed since we return frames immediately
+    // 5. Atomically swap front and back buffers
+    //    After this, LCD DMA will read from the newly updated buffer
+    uint8_t *temp = front_buffer;
+    front_buffer = back_buffer;
+    back_buffer = temp;
 
-    // 4. Set canvas to use display buffer (isolated from camera)
-    //    LCD DMA will read from stable display buffer, never camera PSRAM
-    lv_canvas_set_buffer(camera_canvas, display_buffer,
+    // 6. Set canvas to use new front buffer
+    //    LVGL will configure LCD DMA to read from this buffer
+    lv_canvas_set_buffer(camera_canvas, front_buffer,
                          320, 240, LV_COLOR_FORMAT_NATIVE);
 
-    // 5. Show canvas after first valid frame arrives (prevents initial garbage display)
+    // 7. Show canvas after first valid frame arrives (prevents initial garbage display)
     if (camera_first_frame) {
         lv_obj_clear_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
         camera_first_frame = false;
@@ -711,21 +729,41 @@ static esp_err_t camera_start_preview(void)
         return ESP_ERR_NO_MEM;
     }
 
-    // 2. Allocate dedicated display buffer (150KB PSRAM)
-    //    This buffer isolates camera PSRAM from LCD DMA, eliminating race conditions
-    if (display_buffer == NULL) {
-        display_buffer = (uint8_t *)heap_caps_malloc(
-                             DISPLAY_BUFFER_SIZE,
-                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
-                         );
-        if (display_buffer == NULL) {
-            ESP_LOGE(TAG, "[CAMERA] Failed to allocate display buffer (150KB PSRAM)");
+    // 2. Allocate dual display buffers (300KB PSRAM total)
+    //    True double buffering: LCD DMA reads from front_buffer while CPU writes to back_buffer
+    if (front_buffer == NULL) {
+        front_buffer = (uint8_t *)heap_caps_malloc(
+                           DISPLAY_BUFFER_SIZE,
+                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                       );
+        if (front_buffer == NULL) {
+            ESP_LOGE(TAG, "[CAMERA] Failed to allocate front buffer (150KB PSRAM)");
             vQueueDelete(frame_queue);
             frame_queue = NULL;
             camera_transitioning = false;
             return ESP_ERR_NO_MEM;
         }
-        ESP_LOGI(TAG, "[CAMERA] Display buffer allocated: 150KB PSRAM at %p", display_buffer);
+        ESP_LOGI(TAG, "[CAMERA] Front buffer allocated: 150KB PSRAM at %p", front_buffer);
+    }
+
+    if (back_buffer == NULL) {
+        back_buffer = (uint8_t *)heap_caps_malloc(
+                          DISPLAY_BUFFER_SIZE,
+                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                      );
+        if (back_buffer == NULL) {
+            ESP_LOGE(TAG, "[CAMERA] Failed to allocate back buffer (150KB PSRAM)");
+            // Clean up front buffer if back buffer allocation fails
+            if (front_buffer != NULL) {
+                heap_caps_free(front_buffer);
+                front_buffer = NULL;
+            }
+            vQueueDelete(frame_queue);
+            frame_queue = NULL;
+            camera_transitioning = false;
+            return ESP_ERR_NO_MEM;
+        }
+        ESP_LOGI(TAG, "[CAMERA] Back buffer allocated: 150KB PSRAM at %p", back_buffer);
     }
 
     camera_preview_running = true;
@@ -994,6 +1032,25 @@ static void rotation_button_cb(lv_event_t *e)
     }
 }
 
+#if CONFIG_LV_USE_DEMO_BENCHMARK
+/**
+ * @brief Benchmark button callback - launches LVGL benchmark test
+ */
+static void benchmark_button_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_CLICKED) {
+        ESP_LOGI(TAG, "[BENCHMARK] Starting LVGL benchmark...");
+
+        // Clear screen and run benchmark
+        lv_obj_clean(lv_scr_act());
+        lv_demo_benchmark();
+
+        ESP_LOGI(TAG, "[BENCHMARK] Benchmark started. Check screen for results.");
+    }
+}
+#endif
+
 /**
  * @brief Screen touch event callback - shows touch coordinates
  */
@@ -1167,6 +1224,19 @@ static void create_test_ui_internal(void)
         lv_label_set_text(rot_label, rotation_labels[i]);
         lv_obj_center(rot_label);
     }
+
+    // Benchmark button (right side of rotation buttons)
+#if CONFIG_LV_USE_DEMO_BENCHMARK
+    lv_obj_t *bench_btn = lv_btn_create(tab_status);
+    lv_obj_set_size(bench_btn, 120, 80);
+    lv_obj_set_pos(bench_btn, 175, 90);
+    lv_obj_add_event_cb(bench_btn, benchmark_button_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *bench_label = lv_label_create(bench_btn);
+    lv_label_set_text(bench_label, "Run\nBenchmark");
+    lv_obj_set_style_text_align(bench_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(bench_label);
+#endif
 
     // Touch instruction in Tab 1
     lv_obj_t *info = lv_label_create(tab_status);
