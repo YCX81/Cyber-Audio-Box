@@ -21,8 +21,13 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
+#if CONFIG_LV_USE_DEMO_BENCHMARK
+#include "demos/lv_demos.h"  // LVGL benchmark demo
+#endif
+
 #ifdef CONFIG_BSP_CAMERA_SUPPORT
 #include "esp_camera.h"
+#include "esp_cache.h"  // for esp_cache_msync() - cache flush for DMA coherency
 #endif
 
 // Performance monitoring constants
@@ -40,14 +45,22 @@ EventGroupHandle_t test_event_group;
 // Display handle for rotation testing
 static lv_display_t *g_disp = NULL;
 
-// Camera test globals - Producer-Consumer architecture (following ESP-WHO
-// pattern)
+// Camera test globals - LVGL Timer architecture (eliminates lock contention)
 static QueueHandle_t frame_queue = NULL;
 static TaskHandle_t producer_task_handle = NULL;
-static TaskHandle_t consumer_task_handle = NULL;
+static lv_timer_t *s_camera_timer = NULL;   // LVGL timer for display updates
 static volatile bool camera_preview_running =
     false;                             // volatile for multi-task visibility
+static volatile bool camera_transitioning =
+    false;                             // prevent rapid button clicks
+static volatile bool camera_first_frame =
+    true;                              // delay canvas show until first frame
 static lv_obj_t *camera_canvas = NULL; // LVGL canvas widget
+
+// Dual display buffers for camera (true double buffering to eliminate tearing)
+static uint8_t *front_buffer = NULL;  // LCD DMA reads from this buffer
+static uint8_t *back_buffer = NULL;   // CPU writes to this buffer
+static const size_t DISPLAY_BUFFER_SIZE = 320 * 240 * sizeof(uint16_t); // 153600 bytes (150KB per buffer)
 
 // Microphone test globals
 static int16_t *mic_record_buffer = NULL;
@@ -575,6 +588,19 @@ static esp_err_t test_camera_init(void)
 }
 
 /**
+ * @brief Helper function to swap bytes in an RGB565 buffer.
+ *        This converts little-endian data from the camera to big-endian for the display.
+ */
+static void swap_rgb565_bytes(void *buf, uint32_t size)
+{
+    uint16_t *pixels = (uint16_t *)buf;
+    uint32_t num_pixels = size / 2;
+    for (uint32_t i = 0; i < num_pixels; i++) {
+        pixels[i] = __builtin_bswap16(pixels[i]); // Use hardware byte swap instruction
+    }
+}
+
+/**
  * @brief Camera Producer Task (runs on Core 1)
  *
  * Responsibilities:
@@ -610,84 +636,75 @@ static void camera_producer_task(void *pvParameters)
 }
 
 /**
- * @brief Helper function to swap bytes in an RGB565 buffer.
- *        This converts little-endian data from the camera to big-endian for the display.
- */
-static void swap_rgb565_bytes(void *buf, uint32_t size)
-{
-    uint16_t *pixels = (uint16_t *)buf;
-    uint32_t num_pixels = size / 2;
-    for (uint32_t i = 0; i < num_pixels; i++) {
-        pixels[i] = __builtin_bswap16(pixels[i]); // Use hardware byte swap instruction
-    }
-}
-
-/**
- * @brief Display Consumer Task (runs on Core 0, same as LVGL)
+ * @brief LVGL timer callback for camera display (true double buffering)
  *
- * Responsibilities:
- * 1. Receive frame pointers from queue
- * 2. Swap RGB565 bytes for ESP32-S3 (OUTSIDE lock - reduces lock time 97%)
- * 3. Acquire LVGL lock (only for LVGL API calls)
- * 4. Return previous frame buffer
- * 5. Set frame buffer as canvas buffer
- * 6. Release LVGL lock
+ * This callback runs inside lv_timer_handler() which already holds
+ * the LVGL lock, eliminating lock contention with button callbacks.
+ *
+ * Architecture: True double buffering with front/back buffers
+ * - LCD DMA always reads from front_buffer (stable, never modified)
+ * - CPU always writes to back_buffer (safe, not being displayed)
+ * - Buffers are swapped atomically after write completes
+ * - Cache flush ensures DMA sees updated data
+ *
+ * This eliminates all screen tearing caused by read-write conflicts.
+ *
+ * @param timer LVGL timer handle (unused)
  */
-static void display_consumer_task(void *pvParameters)
+static void camera_display_timer_cb(lv_timer_t *timer)
 {
-    ESP_LOGI(TAG, "[CAMERA] Consumer task started on Core %d", xPortGetCoreID());
+    (void)timer; // Unused parameter
 
     camera_fb_t *new_fb = NULL;
-    camera_fb_t *previous_fb =
-        NULL; // Hold previous frame for lifecycle management
 
-    while (camera_preview_running) {
-        // 1. Wait for frame pointer from queue
-        if (xQueueReceive(frame_queue, &new_fb, portMAX_DELAY) == pdTRUE) {
-            // Check for NULL end signal
-            if (new_fb == NULL) {
-                break; // Exit signal received
-            }
-
-            // 2. Swap bytes BEFORE acquiring lock (safe - buffer not yet shared with LVGL)
-            //    This reduces lock holding time from ~15ms to ~0.4ms
-            swap_rgb565_bytes(new_fb->buf, new_fb->len);
-
-            // 3. Acquire LVGL lock (only for LVGL API calls)
-            if (bsp_display_lock(100)) {
-                // 4. Return previous frame buffer before displaying new one
-                if (previous_fb) {
-                    esp_camera_fb_return(previous_fb);
-                }
-
-                // 5. Set new frame as canvas buffer
-                lv_canvas_set_buffer(camera_canvas, new_fb->buf, new_fb->width,
-                                     new_fb->height, LV_COLOR_FORMAT_NATIVE);
-
-                bsp_display_unlock();
-
-                // 6. Save current frame as "previous" for next cycle
-                previous_fb = new_fb;
-
-            } else {
-                // Failed to acquire lock - LVGL is busy, drop this frame
-                ESP_LOGW(TAG, "[CAMERA] Failed to acquire LVGL lock. Dropping frame.");
-                esp_camera_fb_return(new_fb);
-            }
-        }
+    // Non-blocking receive - don't block LVGL if no frame available
+    if (xQueueReceive(frame_queue, &new_fb, 0) != pdTRUE) {
+        return;  // No frame available, exit quickly
     }
 
-    // Cleanup: Return last frame buffer
-    ESP_LOGI(TAG, "[CAMERA] Consumer task stopping.");
-    if (previous_fb) {
-        esp_camera_fb_return(previous_fb);
+    // Check for NULL (should not happen with timer architecture)
+    if (new_fb == NULL) {
+        return;
     }
-    consumer_task_handle = NULL;
-    vTaskDelete(NULL);
+
+    // 1. Write to back buffer (LCD DMA is reading from front buffer - safe!)
+    memcpy(back_buffer, new_fb->buf, new_fb->len);
+
+    // 2. Perform byte swap on back buffer
+    //    Camera buffer remains unchanged, safe to return immediately
+    swap_rgb565_bytes(back_buffer, new_fb->len);
+
+    // 3. Flush cache to ensure LCD DMA can see the updated data
+    //    This solves cache coherency issues between CPU writes and DMA reads
+    esp_cache_msync(back_buffer, DISPLAY_BUFFER_SIZE, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+
+    // 4. Return camera frame immediately - we're done with it
+    //    This maximizes camera driver's double-buffering efficiency
+    esp_camera_fb_return(new_fb);
+
+    // 5. Atomically swap front and back buffers
+    //    After this, LCD DMA will read from the newly updated buffer
+    uint8_t *temp = front_buffer;
+    front_buffer = back_buffer;
+    back_buffer = temp;
+
+    // 6. Set canvas to use new front buffer
+    //    LVGL will configure LCD DMA to read from this buffer
+    lv_canvas_set_buffer(camera_canvas, front_buffer,
+                         320, 240, LV_COLOR_FORMAT_NATIVE);
+
+    // 7. Show canvas after first valid frame arrives (prevents initial garbage display)
+    if (camera_first_frame) {
+        lv_obj_clear_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
+        camera_first_frame = false;
+    }
 }
 
 /**
- * @brief Start camera preview (Producer-Consumer architecture)
+ * @brief Start camera preview (LVGL timer architecture)
+ *
+ * Uses LVGL timer instead of separate consumer task to eliminate
+ * lock contention between button callbacks and display updates.
  */
 static esp_err_t camera_start_preview(void)
 {
@@ -701,35 +718,93 @@ static esp_err_t camera_start_preview(void)
         return ESP_FAIL;
     }
 
+    // Set transitioning flag to block rapid clicks
+    camera_transitioning = true;
+
     // 1. Create queue with size=2 (double buffering)
     frame_queue = xQueueCreate(2, sizeof(camera_fb_t *));
     if (frame_queue == NULL) {
         ESP_LOGE(TAG, "[CAMERA] Failed to create frame queue");
+        camera_transitioning = false;
         return ESP_ERR_NO_MEM;
     }
 
-    camera_preview_running = true;
+    // 2. Allocate dual display buffers (300KB PSRAM total)
+    //    True double buffering: LCD DMA reads from front_buffer while CPU writes to back_buffer
+    if (front_buffer == NULL) {
+        front_buffer = (uint8_t *)heap_caps_malloc(
+                           DISPLAY_BUFFER_SIZE,
+                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                       );
+        if (front_buffer == NULL) {
+            ESP_LOGE(TAG, "[CAMERA] Failed to allocate front buffer (150KB PSRAM)");
+            vQueueDelete(frame_queue);
+            frame_queue = NULL;
+            camera_transitioning = false;
+            return ESP_ERR_NO_MEM;
+        }
+        ESP_LOGI(TAG, "[CAMERA] Front buffer allocated: 150KB PSRAM at %p", front_buffer);
+    }
 
-    // 2. Create and start producer task on Core 1
+    if (back_buffer == NULL) {
+        back_buffer = (uint8_t *)heap_caps_malloc(
+                          DISPLAY_BUFFER_SIZE,
+                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                      );
+        if (back_buffer == NULL) {
+            ESP_LOGE(TAG, "[CAMERA] Failed to allocate back buffer (150KB PSRAM)");
+            // Clean up front buffer if back buffer allocation fails
+            if (front_buffer != NULL) {
+                heap_caps_free(front_buffer);
+                front_buffer = NULL;
+            }
+            vQueueDelete(frame_queue);
+            frame_queue = NULL;
+            camera_transitioning = false;
+            return ESP_ERR_NO_MEM;
+        }
+        ESP_LOGI(TAG, "[CAMERA] Back buffer allocated: 150KB PSRAM at %p", back_buffer);
+    }
+
+    camera_preview_running = true;
+    camera_first_frame = true;  // Reset first frame flag
+
+    // 3. Create producer task on Core 1
     xTaskCreatePinnedToCore(camera_producer_task, "CamProducer", 4096, NULL, 5,
                             &producer_task_handle, 1);
 
-    // 3. Create and start consumer task on Core 0 (same as LVGL)
-    xTaskCreatePinnedToCore(display_consumer_task, "LvglConsumer", 4096, NULL, 5,
-                            &consumer_task_handle, 0);
-
-    // 4. Show canvas widget
-    if (bsp_display_lock(100)) {
-        lv_obj_clear_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
-        bsp_display_unlock();
+    // 4. Create LVGL timer (runs inside lv_timer_handler, no lock needed)
+    //    Period: 33ms (~30 FPS) - matches camera frame rate
+    s_camera_timer = lv_timer_create(camera_display_timer_cb, 33, NULL);
+    if (s_camera_timer == NULL) {
+        ESP_LOGE(TAG, "[CAMERA] Failed to create LVGL timer");
+        camera_preview_running = false;
+        vTaskDelete(producer_task_handle);
+        producer_task_handle = NULL;
+        vQueueDelete(frame_queue);
+        frame_queue = NULL;
+        camera_transitioning = false;
+        return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "[CAMERA] Preview started (Producer-Consumer architecture)");
+    // 4. Canvas remains hidden until first frame arrives in timer callback
+
+#if CONFIG_LOG_MASTER_LEVEL
+    // Suppress logging during preview to prevent UART blocking and display flicker
+    esp_log_set_level_master(ESP_LOG_NONE);
+#endif
+
+    camera_transitioning = false;
+    // Note: This log won't output when master level is NONE
+    ESP_LOGI(TAG, "[CAMERA] Preview started (LVGL timer architecture)");
     return ESP_OK;
 }
 
 /**
- * @brief Stop camera preview (Producer-Consumer architecture)
+ * @brief Stop camera preview (LVGL timer architecture)
+ *
+ * Safe to call from button callback - no deadlock because timer
+ * deletion happens in the same LVGL context.
  */
 static esp_err_t camera_stop_preview(void)
 {
@@ -737,37 +812,46 @@ static esp_err_t camera_stop_preview(void)
         return ESP_OK;
     }
 
-    // 1. Set flag to stop task loops
+    // Set transitioning flag to block rapid clicks
+    camera_transitioning = true;
+
+    // 1. Set flag to stop producer task
     camera_preview_running = false;
 
-    // 2. Wait for producer task to exit
+    // 2. Delete LVGL timer first (safe - we're inside LVGL callback)
+    if (s_camera_timer != NULL) {
+        lv_timer_delete(s_camera_timer);
+        s_camera_timer = NULL;
+    }
+
+    // 3. Wait for producer task to exit
     while (producer_task_handle != NULL) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
-    // 3. Send NULL as end signal to wake up consumer task
+    // 4. Drain queue and return remaining frames
     if (frame_queue != NULL) {
-        camera_fb_t *end_signal = NULL;
-        xQueueSend(frame_queue, &end_signal, 0);
-    }
-
-    // 4. Wait for consumer task to exit
-    while (consumer_task_handle != NULL) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-
-    // 5. Delete queue
-    if (frame_queue != NULL) {
+        camera_fb_t *fb = NULL;
+        while (xQueueReceive(frame_queue, &fb, 0) == pdTRUE) {
+            if (fb != NULL) {
+                esp_camera_fb_return(fb);
+            }
+        }
         vQueueDelete(frame_queue);
         frame_queue = NULL;
     }
 
-    // 6. Hide canvas widget
-    if (bsp_display_lock(100)) {
-        lv_obj_add_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
-        bsp_display_unlock();
-    }
+    // Note: s_previous_fb no longer used (frames returned immediately in timer callback)
 
+    // 5. Hide canvas widget (already inside LVGL context from button callback)
+    lv_obj_add_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
+
+#if CONFIG_LOG_MASTER_LEVEL
+    // Restore logging after preview stops
+    esp_log_set_level_master(ESP_LOG_INFO);
+#endif
+
+    camera_transitioning = false;
     ESP_LOGI(TAG, "[CAMERA] Preview stopped");
     return ESP_OK;
 }
@@ -784,11 +868,10 @@ static esp_err_t test_microphone_record(void)
     if (g_mic_codec == NULL) {
         ESP_LOGE(TAG, "[FAIL] Microphone codec not initialized");
         if (mic_status_label) {
-            bsp_display_lock(0);
+            // No lock needed - already inside LVGL callback context
             lv_label_set_text(mic_status_label, "Mic: Not Initialized!");
             lv_obj_set_style_text_color(mic_status_label, lv_color_hex(0xFF0000),
                                         LV_PART_MAIN);
-            bsp_display_unlock();
         }
         return ESP_FAIL;
     }
@@ -821,11 +904,9 @@ static esp_err_t test_microphone_record(void)
         return ESP_ERR_NO_MEM;
     }
 
-    // Update status label
+    // Update status label (no lock needed - already inside LVGL callback context)
     if (mic_status_label) {
-        bsp_display_lock(0);
         lv_label_set_text(mic_status_label, "Recording... (3s)");
-        bsp_display_unlock();
     }
 
     // Record audio
@@ -841,11 +922,9 @@ static esp_err_t test_microphone_record(void)
     ESP_LOGI(TAG, "[DATA] Recorded %zu bytes (3 seconds at 16kHz stereo)",
              mic_record_size);
 
-    // Update status label
+    // Update status label (no lock needed - already inside LVGL callback context)
     if (mic_status_label) {
-        bsp_display_lock(0);
         lv_label_set_text(mic_status_label, "Recording Complete!");
-        bsp_display_unlock();
     }
 
     esp_codec_dev_close(g_mic_codec);
@@ -889,11 +968,9 @@ static esp_err_t test_microphone_playback(void)
     bsp_io_expander_set_pa_en(1);
     vTaskDelay(pdMS_TO_TICKS(100));
 
-    // Update status label
+    // Update status label (no lock needed - already inside LVGL callback context)
     if (mic_status_label) {
-        bsp_display_lock(0);
         lv_label_set_text(mic_status_label, "Playing...");
-        bsp_display_unlock();
     }
 
     // Playback recorded audio
@@ -908,11 +985,9 @@ static esp_err_t test_microphone_playback(void)
     // Wait for playback to complete
     vTaskDelay(pdMS_TO_TICKS(3100));
 
-    // Update status label
+    // Update status label (no lock needed - already inside LVGL callback context)
     if (mic_status_label) {
-        bsp_display_lock(0);
         lv_label_set_text(mic_status_label, "Playback Complete!");
-        bsp_display_unlock();
     }
 
     // Cleanup
@@ -957,6 +1032,25 @@ static void rotation_button_cb(lv_event_t *e)
     }
 }
 
+#if CONFIG_LV_USE_DEMO_BENCHMARK
+/**
+ * @brief Benchmark button callback - launches LVGL benchmark test
+ */
+static void benchmark_button_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_CLICKED) {
+        ESP_LOGI(TAG, "[BENCHMARK] Starting LVGL benchmark...");
+
+        // Clear screen and run benchmark
+        lv_obj_clean(lv_scr_act());
+        lv_demo_benchmark();
+
+        ESP_LOGI(TAG, "[BENCHMARK] Benchmark started. Check screen for results.");
+    }
+}
+#endif
+
 /**
  * @brief Screen touch event callback - shows touch coordinates
  */
@@ -979,32 +1073,29 @@ static void screen_event_cb(lv_event_t *e)
 #ifdef CONFIG_BSP_CAMERA_SUPPORT
 /**
  * @brief Camera preview button callback
+ *
+ * Safe to call start/stop preview - LVGL timer architecture eliminates
+ * the deadlock that occurred with the old consumer task approach.
  */
 static void camera_preview_btn_cb(lv_event_t *e)
 {
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_CLICKED) {
+        // Ignore rapid clicks during state transition
+        if (camera_transitioning) {
+            ESP_LOGW(TAG, "[CAMERA] Ignoring click - transition in progress");
+            return;
+        }
+
         lv_obj_t *btn = lv_event_get_target(e);
         lv_obj_t *label = lv_obj_get_child(btn, 0);
 
         if (camera_preview_running) {
             camera_stop_preview();
             lv_label_set_text(label, "Start Preview");
-            // Hide canvas when preview stops
-            if (camera_canvas) {
-                bsp_display_lock(0);
-                lv_obj_add_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
-                bsp_display_unlock();
-            }
         } else {
             camera_start_preview();
             lv_label_set_text(label, "Stop Preview");
-            // Show canvas when preview starts
-            if (camera_canvas) {
-                bsp_display_lock(0);
-                lv_obj_clear_flag(camera_canvas, LV_OBJ_FLAG_HIDDEN);
-                bsp_display_unlock();
-            }
         }
     }
 }
@@ -1032,10 +1123,12 @@ static void mic_playback_btn_cb(lv_event_t *e)
     }
 }
 
-static void create_test_ui(void)
+/**
+ * @brief Internal function to create test UI (called from LVGL context)
+ */
+static void create_test_ui_internal(void)
 {
-    // Lock LVGL mutex
-    bsp_display_lock(0);
+    // No lock needed - running inside LVGL timer context
 
     // Get active screen
     lv_obj_t *scr = lv_scr_act();
@@ -1131,6 +1224,19 @@ static void create_test_ui(void)
         lv_label_set_text(rot_label, rotation_labels[i]);
         lv_obj_center(rot_label);
     }
+
+    // Benchmark button (right side of rotation buttons)
+#if CONFIG_LV_USE_DEMO_BENCHMARK
+    lv_obj_t *bench_btn = lv_btn_create(tab_status);
+    lv_obj_set_size(bench_btn, 120, 80);
+    lv_obj_set_pos(bench_btn, 175, 90);
+    lv_obj_add_event_cb(bench_btn, benchmark_button_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *bench_label = lv_label_create(bench_btn);
+    lv_label_set_text(bench_label, "Run\nBenchmark");
+    lv_obj_set_style_text_align(bench_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(bench_label);
+#endif
 
     // Touch instruction in Tab 1
     lv_obj_t *info = lv_label_create(tab_status);
@@ -1245,10 +1351,25 @@ static void create_test_ui(void)
     lv_obj_add_event_cb(scr, screen_event_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(scr, screen_event_cb, LV_EVENT_RELEASED, NULL);
 
-    // Unlock LVGL mutex
-    bsp_display_unlock();
-
     ESP_LOGI(TAG, "[UI] Tabview interface created (Status, Camera, Audio)");
+}
+
+/**
+ * @brief One-shot timer callback to create UI in LVGL context
+ */
+static void init_ui_timer_cb(lv_timer_t *timer)
+{
+    create_test_ui_internal();
+    lv_timer_delete(timer);
+}
+
+/**
+ * @brief Schedule UI creation in LVGL context (no lock needed)
+ */
+static void create_test_ui(void)
+{
+    // Create one-shot timer to run in LVGL context
+    lv_timer_create(init_ui_timer_cb, 0, NULL);
 }
 
 /******************************************************************************
