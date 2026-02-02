@@ -220,6 +220,192 @@ esp_err_t bsp_imu_init(void);
 esp_err_t bsp_imu_read(bsp_imu_data_t* data);
 /** @} */  // end of imu
 
+#ifdef CONFIG_BSP_WIFI_SUPPORT
+/** @defgroup g09_wifi WiFi
+ *  @brief WiFi BSP API (Station mode)
+ *  @{
+ */
+
+/**
+ * @brief WiFi连接事件回调函数类型
+ *
+ * @param event WiFi事件类型
+ * @param data 事件数据（可选）
+ */
+typedef void (*bsp_wifi_event_cb_t)(uint32_t event, void* data);
+
+/**
+ * @brief WiFi配置结构
+ */
+typedef struct {
+    char ssid[32];                    /*!< WiFi SSID */
+    char password[64];                /*!< WiFi密码 */
+    bsp_wifi_event_cb_t event_cb;     /*!< 事件回调函数（可选） */
+} bsp_wifi_config_t;
+
+/**
+ * @brief WiFi扫描结果结构
+ */
+typedef struct {
+    char ssid[33];       /*!< SSID */
+    int8_t rssi;         /*!< 信号强度 (dBm) */
+    uint8_t channel;     /*!< 信道 */
+    uint8_t authmode;    /*!< 加密模式 */
+} bsp_wifi_ap_record_t;
+
+/**
+ * @brief 初始化WiFi驱动（Station模式）
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_wifi_init(void);
+
+/**
+ * @brief 连接到WiFi接入点
+ *
+ * @param config WiFi配置（SSID和密码）
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on connection error
+ */
+esp_err_t bsp_wifi_connect(const bsp_wifi_config_t* config);
+
+/**
+ * @brief 断开WiFi连接
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_wifi_disconnect(void);
+
+/**
+ * @brief 扫描周围WiFi接入点
+ *
+ * @param[out] ap_records 扫描结果数组
+ * @param[in,out] ap_count 输入：数组大小；输出：实际扫描到的AP数量
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on scan error
+ */
+esp_err_t bsp_wifi_scan(bsp_wifi_ap_record_t* ap_records, uint16_t* ap_count);
+
+/**
+ * @brief 获取WiFi连接状态
+ *
+ * @return true if connected, false otherwise
+ */
+bool bsp_wifi_is_connected(void);
+
+/**
+ * @brief 获取分配的IP地址
+ *
+ * @param[out] ip_str IP地址字符串（格式："192.168.1.100"）
+ * @param[in] max_len 缓冲区大小（建议16字节）
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL if not connected
+ */
+esp_err_t bsp_wifi_get_ip(char* ip_str, size_t max_len);
+
+/**
+ * @brief 反初始化WiFi驱动
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_wifi_deinit(void);
+
+/** @} */  // end of wifi
+#endif  // CONFIG_BSP_WIFI_SUPPORT
+
+#ifdef CONFIG_BSP_BLE_SUPPORT
+/** @defgroup g10_bluetooth Bluetooth
+ *  @brief BLE BSP API (GATT Server mode)
+ *  @{
+ */
+
+/**
+ * @brief BLE扫描结果结构
+ */
+typedef struct {
+    uint8_t address[6];    /*!< MAC地址 */
+    char name[32];         /*!< 设备名称 */
+    int8_t rssi;           /*!< 信号强度 (dBm) */
+} bsp_ble_device_t;
+
+/**
+ * @brief BLE事件回调函数类型
+ *
+ * @param event BLE事件类型
+ * @param data 事件数据
+ */
+typedef void (*bsp_ble_event_cb_t)(uint32_t event, void* data);
+
+/**
+ * @brief 初始化BLE（GATT服务器模式）
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_ble_init(void);
+
+/**
+ * @brief 启动BLE广播
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_ble_start_advertising(void);
+
+/**
+ * @brief 停止BLE广播
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_ble_stop_advertising(void);
+
+/**
+ * @brief 扫描周围BLE设备
+ *
+ * @param[out] devices 扫描结果数组
+ * @param[in,out] device_count 输入：数组大小；输出：扫描到的设备数量
+ * @param[in] scan_duration_sec 扫描持续时间（秒）
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on scan error
+ */
+esp_err_t bsp_ble_scan(bsp_ble_device_t* devices, uint16_t* device_count, uint8_t scan_duration_sec);
+
+/**
+ * @brief 获取BLE MAC地址
+ *
+ * @param[out] mac 6字节MAC地址数组
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_ble_get_mac(uint8_t* mac);
+
+/**
+ * @brief 反初始化BLE
+ *
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL on error
+ */
+esp_err_t bsp_ble_deinit(void);
+
+/** @} */  // end of bluetooth
+#endif  // CONFIG_BSP_BLE_SUPPORT
+
 #ifdef CONFIG_BSP_CAMERA_SUPPORT
 /** @defgroup g08_camera Camera
  *  @brief Camera BSP API

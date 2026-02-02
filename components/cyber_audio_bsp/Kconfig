@@ -105,4 +105,78 @@ menu "Board Support Package(CYBER_AUDIO_BOX)"
                 Enable OV2640 camera support. The camera uses DVP interface.
                 Requires esp32-camera component.
     endmenu
+
+    menu "WiFi"
+        config BSP_WIFI_SUPPORT
+            bool "Enable WiFi support"
+            default y
+            help
+                Enable WiFi connectivity (Station mode)
+
+        config BSP_WIFI_AUTO_RECONNECT
+            bool "Enable automatic reconnection"
+            depends on BSP_WIFI_SUPPORT
+            default y
+            help
+                Automatically reconnect when WiFi connection is lost
+
+        config BSP_WIFI_MAX_RETRY
+            int "Maximum retry attempts"
+            depends on BSP_WIFI_AUTO_RECONNECT
+            default 5
+            range 1 100
+            help
+                Maximum number of reconnection attempts
+
+        config BSP_WIFI_RETRY_INTERVAL_MS
+            int "Retry interval (milliseconds)"
+            depends on BSP_WIFI_AUTO_RECONNECT
+            default 5000
+            range 1000 60000
+            help
+                Delay between reconnection attempts
+
+        config BSP_WIFI_POWER_SAVE
+            bool "Enable WiFi power save mode"
+            depends on BSP_WIFI_SUPPORT
+            default n
+            help
+                Enable modem sleep power saving mode (DTIM listening)
+
+        config BSP_WIFI_NTP_ENABLE
+            bool "Enable NTP time synchronization"
+            depends on BSP_WIFI_SUPPORT
+            default y
+            help
+                Automatically synchronize system time via NTP after WiFi connection
+
+        config BSP_WIFI_NTP_SERVER
+            string "NTP server address"
+            depends on BSP_WIFI_NTP_ENABLE
+            default "pool.ntp.org"
+            help
+                NTP server hostname or IP address
+
+        config BSP_WIFI_TIMEZONE
+            string "Timezone (POSIX format)"
+            depends on BSP_WIFI_NTP_ENABLE
+            default "CST-8"
+            help
+                Timezone in POSIX format (e.g., "CST-8" for China, "EST5EDT" for US East)
+    endmenu
+
+    menu "Bluetooth"
+        config BSP_BLE_SUPPORT
+            bool "Enable BLE support"
+            default y
+            help
+                Enable Bluetooth Low Energy (BLE) connectivity
+
+        config BSP_BLE_DEVICE_NAME
+            string "BLE device name"
+            depends on BSP_BLE_SUPPORT
+            default "CyberAudioBox"
+            help
+                Device name visible in BLE scanning (max 29 characters)
+    endmenu
 endmenu
