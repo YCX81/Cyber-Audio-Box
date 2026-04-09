@@ -65,7 +65,7 @@ git add -A
 git commit -m "feat(scope): add feature description"
 ```
 
-**提交规范**：参考 [commit.md](.claude/skills/commit.md)
+**提交规范**：遵循 [Conventional Commits](https://www.conventionalcommits.org/) 规范
 
 ### 3. 本地测试
 

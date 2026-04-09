@@ -34,9 +34,9 @@ sdkconfig.*.old
 # 日志文件
 *.log
 
-# Claude Code (keep configuration private)
+# AI 辅助工具配置 (私有)
+.ai/
 .claude/
 
-#参考代码
-/esp-who.claude/
-CLAUDE.md
+# 参考代码
+/esp-who/

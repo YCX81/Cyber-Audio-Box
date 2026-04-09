@@ -372,8 +372,7 @@ Cyber_Audio_Box/
 ├── CMakeLists.txt                    # 主 CMake 配置
 ├── sdkconfig.defaults                # 默认配置
 ├── README.md                         # 本文件 (中文)
-├── README_EN.md                      # 英文 README
-└── CLAUDE.md                         # Claude 项目说明
+└── README_EN.md                      # 英文 README
 ```
 
 ---

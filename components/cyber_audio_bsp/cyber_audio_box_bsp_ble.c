@@ -118,11 +118,13 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
             memcpy(s_scan_devices[s_scan_count].address, event->disc.addr.val, 6);
 
             /* 提取设备名称 */
-            uint8_t len;
-            const uint8_t *name_data = ble_hs_adv_parse_name(event->disc.data, event->disc.length_data, &len);
-            if (name_data != NULL && len > 0) {
-                size_t copy_len = len < (sizeof(s_scan_devices[s_scan_count].name) - 1) ? len : (sizeof(s_scan_devices[s_scan_count].name) - 1);
-                memcpy(s_scan_devices[s_scan_count].name, name_data, copy_len);
+            struct ble_hs_adv_fields fields;
+            int rc = ble_hs_adv_parse_fields(&fields, event->disc.data, event->disc.length_data);
+            if (rc == 0 && fields.name != NULL && fields.name_len > 0) {
+                size_t copy_len = fields.name_len < (sizeof(s_scan_devices[s_scan_count].name) - 1)
+                                  ? fields.name_len
+                                  : (sizeof(s_scan_devices[s_scan_count].name) - 1);
+                memcpy(s_scan_devices[s_scan_count].name, fields.name, copy_len);
                 s_scan_devices[s_scan_count].name[copy_len] = '\0';
             } else {
                 strcpy(s_scan_devices[s_scan_count].name, "Unknown");
