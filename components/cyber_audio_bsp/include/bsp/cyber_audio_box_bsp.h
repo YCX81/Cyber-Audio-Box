@@ -82,7 +82,7 @@
  *  @note Power amplifier is controlled via PCA9557 IO expander
  *  @{
  */
-#define BSP_ES7210_I2C_ADDR (0x82)       // Hardware-specific I2C address for ES7210
+#define BSP_ES7210_I2C_ADDR (0x82)  // Hardware-specific I2C address for ES7210
 #define BSP_I2S_SCLK (GPIO_NUM_14)
 #define BSP_I2S_MCLK (GPIO_NUM_38)
 #define BSP_I2S_LCLK (GPIO_NUM_13)
@@ -122,11 +122,6 @@
 #define BSP_SD_DET (GPIO_NUM_NC)
 #define BSP_SD_POWER (GPIO_NUM_NC)
 
-/* uSD card SPI (not used) */
-#define BSP_SD_SPI_MISO (GPIO_NUM_21)
-#define BSP_SD_SPI_CS (GPIO_NUM_NC)
-#define BSP_SD_SPI_MOSI (GPIO_NUM_48)
-#define BSP_SD_SPI_CLK (GPIO_NUM_47)
 /** @} */  // end of storage
 
 /** @defgroup g06_io_expander PCA9557 IO Expander
@@ -137,9 +132,9 @@
 #define BSP_PCA9557_I2C_ADDR (0x19)
 
 /* PCA9557 GPIO bit definitions */
-#define BSP_PCA9557_LCD_CS_BIT    (0)  // Bit 0: LCD CS control
-#define BSP_PCA9557_PA_EN_BIT     (1)  // Bit 1: Power Amplifier Enable
-#define BSP_PCA9557_DVP_PWDN_BIT  (2)  // Bit 2: Camera Power Down
+#define BSP_PCA9557_LCD_CS_BIT (0)    // Bit 0: LCD CS control
+#define BSP_PCA9557_PA_EN_BIT (1)     // Bit 1: Power Amplifier Enable
+#define BSP_PCA9557_DVP_PWDN_BIT (2)  // Bit 2: Camera Power Down
 
 /**
  * @brief Initialize PCA9557 IO Expander
@@ -192,12 +187,12 @@ esp_err_t bsp_io_expander_set_dvp_pwdn(uint8_t level);
  * @brief IMU data structure
  */
 typedef struct {
-    float acc_x;   /*!< Accelerometer X-axis (g) */
-    float acc_y;   /*!< Accelerometer Y-axis (g) */
-    float acc_z;   /*!< Accelerometer Z-axis (g) */
-    float gyro_x;  /*!< Gyroscope X-axis (dps) */
-    float gyro_y;  /*!< Gyroscope Y-axis (dps) */
-    float gyro_z;  /*!< Gyroscope Z-axis (dps) */
+    float acc_x;  /*!< Accelerometer X-axis (g) */
+    float acc_y;  /*!< Accelerometer Y-axis (g) */
+    float acc_z;  /*!< Accelerometer Z-axis (g) */
+    float gyro_x; /*!< Gyroscope X-axis (dps) */
+    float gyro_y; /*!< Gyroscope Y-axis (dps) */
+    float gyro_z; /*!< Gyroscope Z-axis (dps) */
 } bsp_imu_data_t;
 
 /**
@@ -226,18 +221,18 @@ esp_err_t bsp_imu_read(bsp_imu_data_t* data);
  *  @note Camera power is controlled via PCA9557 IO expander
  *  @{
  */
-#define BSP_CAMERA_XCLK    (GPIO_NUM_5)
-#define BSP_CAMERA_PCLK    (GPIO_NUM_7)
-#define BSP_CAMERA_VSYNC   (GPIO_NUM_3)
-#define BSP_CAMERA_HREF    (GPIO_NUM_46)
-#define BSP_CAMERA_D0      (GPIO_NUM_16)
-#define BSP_CAMERA_D1      (GPIO_NUM_18)
-#define BSP_CAMERA_D2      (GPIO_NUM_8)
-#define BSP_CAMERA_D3      (GPIO_NUM_17)
-#define BSP_CAMERA_D4      (GPIO_NUM_15)
-#define BSP_CAMERA_D5      (GPIO_NUM_6)
-#define BSP_CAMERA_D6      (GPIO_NUM_4)
-#define BSP_CAMERA_D7      (GPIO_NUM_9)
+#define BSP_CAMERA_XCLK (GPIO_NUM_5)
+#define BSP_CAMERA_PCLK (GPIO_NUM_7)
+#define BSP_CAMERA_VSYNC (GPIO_NUM_3)
+#define BSP_CAMERA_HREF (GPIO_NUM_46)
+#define BSP_CAMERA_D0 (GPIO_NUM_16)
+#define BSP_CAMERA_D1 (GPIO_NUM_18)
+#define BSP_CAMERA_D2 (GPIO_NUM_8)
+#define BSP_CAMERA_D3 (GPIO_NUM_17)
+#define BSP_CAMERA_D4 (GPIO_NUM_15)
+#define BSP_CAMERA_D5 (GPIO_NUM_6)
+#define BSP_CAMERA_D6 (GPIO_NUM_4)
+#define BSP_CAMERA_D7 (GPIO_NUM_9)
 
 /**
  * @brief Initialize camera
@@ -248,7 +243,7 @@ esp_err_t bsp_imu_read(bsp_imu_data_t* data);
  */
 esp_err_t bsp_camera_init(void);
 /** @} */  // end of camera
-#endif  // CONFIG_BSP_CAMERA_SUPPORT
+#endif     // CONFIG_BSP_CAMERA_SUPPORT
 
 /** \addtogroup g05_buttons
  *  @brief BSP Buttons
@@ -461,7 +456,6 @@ esp_err_t bsp_spiffs_unmount(void);
  * @attention IO2 is also routed to RGB LED and push button
  **************************************************************************************************/
 #define BSP_SD_MOUNT_POINT CONFIG_BSP_SD_MOUNT_POINT
-#define BSP_SDSPI_HOST (SPI2_HOST)
 
 /**
  * @brief BSP SD card configuration structure
@@ -469,10 +463,7 @@ esp_err_t bsp_spiffs_unmount(void);
 typedef struct {
     const esp_vfs_fat_sdmmc_mount_config_t* mount;
     sdmmc_host_t* host;
-    union {
-        const sdmmc_slot_config_t* sdmmc;
-        const sdspi_device_config_t* sdspi;
-    } slot;
+    const sdmmc_slot_config_t* sdmmc;
 } bsp_sdcard_cfg_t;
 
 /**
@@ -515,33 +506,25 @@ sdmmc_card_t* bsp_sdcard_get_handle(void);
  *
  * @param slot SD card slot
  * @param config Structure which will be filled
- */
-void bsp_sdcard_get_sdmmc_host(const int slot, sdmmc_host_t* config);
-
-/**
- * @brief Get SD card SPI host config
  *
- * @param slot SD card slot
- * @param config Structure which will be filled
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL if host config pointer is null
  */
-void bsp_sdcard_get_sdspi_host(const int slot, sdmmc_host_t* config);
+esp_err_t bsp_sdcard_get_sdmmc_host(const int slot, sdmmc_host_t* config);
 
 /**
  * @brief Get SD card MMC slot config
  *
  * @param slot SD card slot
  * @param config Structure which will be filled
- */
-void bsp_sdcard_sdmmc_get_slot(const int slot, sdmmc_slot_config_t* config);
-
-/**
- * @brief Get SD card SPI slot config
  *
- * @param spi_host SPI host ID
- * @param config Structure which will be filled
+ * @return
+ *      - ESP_OK on success
+ *      - ESP_FAIL if slot config pointer is null
  */
-void bsp_sdcard_sdspi_get_slot(const spi_host_device_t spi_host,
-                               sdspi_device_config_t* config);
+esp_err_t bsp_sdcard_sdmmc_get_slot(const int slot,
+                                    sdmmc_slot_config_t* config);
 
 /**
  * @brief Mount microSD card to virtual file system (MMC mode)
@@ -557,21 +540,6 @@ void bsp_sdcard_sdspi_get_slot(const spi_host_device_t spi_host,
  * drivers
  */
 esp_err_t bsp_sdcard_sdmmc_mount(bsp_sdcard_cfg_t* cfg);
-
-/**
- * @brief Mount microSD card to virtual file system (SPI mode)
- *
- * @param cfg SD card configuration
- *
- * @return
- *      - ESP_OK on success
- *      - ESP_ERR_INVALID_STATE if esp_vfs_fat_sdmmc_mount was already called
- *      - ESP_ERR_NO_MEM if memory cannot be allocated
- *      - ESP_FAIL if partition cannot be mounted
- *      - other error codes from SDMMC or SPI drivers, SDMMC protocol, or FATFS
- * drivers
- */
-esp_err_t bsp_sdcard_sdspi_mount(bsp_sdcard_cfg_t* cfg);
 
 /** @} */  // end of storage
 
@@ -604,10 +572,11 @@ esp_err_t bsp_sdcard_sdspi_mount(bsp_sdcard_cfg_t* cfg);
  * @note Simplified for esp_lvgl_adapter - most config is in adapter defaults
  */
 typedef struct {
-    uint32_t buffer_height; /*!< Height of buffer in lines (0 = use full screen height) */
+    uint32_t buffer_height; /*!< Height of buffer in lines (0 = use full screen
+                             height) */
     bool double_buffer;     /*!< True, if should be allocated two buffers */
     struct {
-        unsigned int buff_dma : 1;    /*!< Allocated LVGL buffer will be DMA capable */
+        unsigned int buff_dma : 1; /*!< Allocated LVGL buffer will be DMA capable */
         unsigned int buff_spiram : 1; /*!< Allocated LVGL buffer will be in PSRAM */
     } flags;
 } bsp_display_cfg_t;
