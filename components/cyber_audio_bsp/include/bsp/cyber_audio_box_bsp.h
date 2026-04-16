@@ -31,7 +31,7 @@
 #endif  // BSP_CONFIG_NO_GRAPHIC_LIB == 0
 
 #ifdef CONFIG_BSP_CAMERA_SUPPORT
-#include "esp_camera.h"
+#include "esp_video_init.h"
 #endif  // CONFIG_BSP_CAMERA_SUPPORT
 
 /**************************************************************************************************
@@ -573,7 +573,7 @@ esp_err_t bsp_sdcard_sdmmc_mount(bsp_sdcard_cfg_t* cfg);
  */
 typedef struct {
     uint32_t buffer_height; /*!< Height of buffer in lines (0 = use full screen
-                           height) */
+                         height) */
     bool double_buffer;     /*!< True, if should be allocated two buffers */
     struct {
         unsigned int buff_dma : 1; /*!< Allocated LVGL buffer will be DMA capable */

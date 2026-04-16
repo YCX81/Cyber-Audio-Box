@@ -197,8 +197,8 @@ lv_display_t* bsp_display_start_with_config(const bsp_display_cfg_t* cfg)
             ESP_LV_ADAPTER_ROTATE_0)
     };
     lv_adapter_disp_cfg.profile.buffer_height =
-        cfg->buffer_height > 0 ? cfg->buffer_height : 20;
-    lv_adapter_disp_cfg.profile.use_psram = false;  // SPI DMA needs DRAM
+        cfg->buffer_height > 0 ? cfg->buffer_height : 240;
+    lv_adapter_disp_cfg.profile.use_psram = true;
     lv_adapter_disp_cfg.profile.require_double_buffer = cfg->double_buffer;
 
     disp = esp_lv_adapter_register_display(&lv_adapter_disp_cfg);

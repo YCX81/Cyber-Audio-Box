@@ -40,9 +40,15 @@ dependencies:
     version: "^1.0.1"
     public: true
 
-  # Camera support
-  espressif/esp32-camera:
-    version: "^2.0.13"
+  # Camera support (esp_video V4L2 framework)
+  espressif/esp_video:
+    version: "~2.0"
     public: true
     rules:
-      - if: "idf_version >= 5.3"
+      - if: "idf_version >= 5.4"
+
+  espressif/esp_cam_sensor:
+    version: "~2.0"
+    public: true
+    rules:
+      - if: "idf_version >= 5.4"
