@@ -98,9 +98,9 @@
  *  @note LCD CS is controlled via PCA9557 IO expander
  *  @{
  */
-#define BSP_LCD_DATA0 (GPIO_NUM_40)  // SPI MOSI
-#define BSP_LCD_PCLK (GPIO_NUM_41)   // SPI CLK
-#define BSP_LCD_CS (GPIO_NUM_NC)     // Controlled by PCA9557
+#define BSP_LCD_MOSI (GPIO_NUM_40)  // SPI MOSI
+#define BSP_LCD_CLK (GPIO_NUM_41)   // SPI CLK
+#define BSP_LCD_CS (GPIO_NUM_NC)    // Controlled by PCA9557
 #define BSP_LCD_DC (GPIO_NUM_39)
 #define BSP_LCD_RST (GPIO_NUM_NC)
 
@@ -573,7 +573,7 @@ esp_err_t bsp_sdcard_sdmmc_mount(bsp_sdcard_cfg_t* cfg);
  */
 typedef struct {
     uint32_t buffer_height; /*!< Height of buffer in lines (0 = use full screen
-                             height) */
+                           height) */
     bool double_buffer;     /*!< True, if should be allocated two buffers */
     struct {
         unsigned int buff_dma : 1; /*!< Allocated LVGL buffer will be DMA capable */

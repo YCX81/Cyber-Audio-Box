@@ -7,7 +7,7 @@ else()
 endif()
 
 idf_component_register(
-    SRCS "cyber_audio_box_bsp_storage.c"
+    SRCS "cyber_audio_box_bsp_display.c" "cyber_audio_box_bsp_storage.c"
          "cyber_audio_box_bsp_io_exp.c"
          "cyber_audio_box_bsp.c"
          "cyber_audio_box_bsp_idf5.c"
